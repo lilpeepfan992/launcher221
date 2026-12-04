@@ -1,32 +1,48 @@
 # launcher21
 
-A zero-dependency game launcher for **Rust Minecraft** (Horizon engine — Minecraft Java 26.3 re-implemented in Rust with wgpu, no Java VM in the game loop).
+A zero-dependency game launcher for **Rust Minecraft** (Horizon engine — Minecraft Java Edition 26.3 re-implemented in Rust with wgpu, no Java VM in the game loop).
 
 ## Features
 
 - **ely.by authorization** — sign in with a nickname only, or with an e-mail/nickname + password. Registration opens ely.by in the browser. Passwords are never stored (session token only).
 - **Skins** — your skin and the skins of ALL other players load from ely.by in game (built-in local skin/discovery service). Change your skin in the launcher without leaving it (URL, file or ely.by nickname).
-- **Unlimited friends** — invite-code multiplayer admits up to **20 players** (engine patch; the stock engine kicked everyone after 2). The Mojang license check is disabled: offline sessions can host and join by invite code.
+- **Up to 20 players** — invite-code multiplayer admits up to **20 players** (the stock engine kicked everyone after 2). The Mojang license check is disabled: offline sessions can host and join by invite code.
 - **Maps & Resource Packs from Modrinth** — extended search with category filters, sorting and pagination for Minecraft 26.3.
-- **Engine auto-download** — the launcher downloads the Rust Minecraft engine binaries from this repository (`engine/manifest.json`), verifies sha256 and repairs broken files automatically.
-- **Small window, centered; Minecraft-style font; creeper logo; no terminal window** on Windows.
+- **Engine auto-download + local patching** — on first run the launcher downloads the official Horizon nightly archive (SHA-256 verified), applies its own patches locally and verifies the result.
+- **No terminal window** on Windows (`windows_subsystem = "windows"`), window centered, Minecraft-style pixel font, creeper logo.
 - Everything lives in one `data/` folder next to the launcher.
+
+## The engine patches (src/engine_patch.rs)
+
+The launcher downloads the **official Horizon nightly** (`https://dl.playhorizon.dev/nightly/...`, hash-pinned) and patches the engine binary locally — every patch is same-size, idempotent and verified by sha256 of the result:
+
+| Patch | Effect |
+| --- | --- |
+| `auth::has_joined` → zeroed result | offline invite-code sessions work, no "failed to verify username" |
+| `OnlineMode::lan` je→jmp | offline players can host by invite code |
+| `lan::Shared::try_admit` count=0, max=20 | up to 20 players (was 2 — a third join kicked someone) |
+| `friends::host::carry/share` unlimited | no relay session cap |
+| discovery + profile endpoints → 127.0.0.1 skin service | all players' ely.by skins render in game |
+
+If the engine upstream changes and a pattern is not found, the affected patch is skipped with a note and the vanilla binary still runs.
 
 ## Repository layout
 
 ```
-src/                  launcher source (Rust, eframe/egui)
-engine/manifest.json  per-platform engine files: size, sha256, chunk list
-engine/chunks/        gzip chunks of the engine binaries (client, prepare, dxcompiler)
+src/                  launcher source (Rust, eframe/egui 0.31)
+src/assets_b64.rs     binary assets (font, icons) embedded as base64 — the repo stays text-only
+build.rs              decodes the base64 assets into OUT_DIR at compile time
 ```
 
 ## Build
 
 ```
-cargo build --release                            # Linux
-cargo build --release --target x86_64-pc-windows-gnu   # Windows (mingw-w64)
+cargo build --release                                    # Linux
+cargo build --release --target x86_64-pc-windows-gnu     # Windows (mingw-w64)
 ```
 
-## How the engine download works
+## Credits
 
-On first run (or when files are missing/corrupted) the launcher reads `engine/manifest.json`, downloads the gzip chunks from `raw.githubusercontent.com/lilpeepfan992/launcher221/main/engine/chunks/...`, reassembles, gunzips and verifies sha256 before use.
+- Horizon (Rust Minecraft): https://github.com/horizon-rust/horizon — LGPL-3.0, unofficial, not affiliated with Mojang or Microsoft.
+- ely.by — skins and accounts.
+- Modrinth — maps, datapacks and resource packs catalogs.
