@@ -1,5 +1,6 @@
-// build.rs — decode the base64-embedded assets (src/assets_b64.rs) into
-// OUT_DIR/assets so the repository itself stays text-only.
+// build.rs — decode the base64-embedded assets (src/assets_b64*.rs, split across
+// part files to keep each file small) into OUT_DIR/assets so the repository
+// itself stays text-only.
 use std::path::PathBuf;
 
 fn b64decode(s: &str) -> Vec<u8> {
@@ -21,10 +22,9 @@ fn b64decode(s: &str) -> Vec<u8> {
 }
 
 /// Parse `pub const NAME_B64: &str = concat!("..", "..",);` blocks.
-fn load_consts(path: &std::path::Path) -> Vec<(String, String)> {
-    let text = std::fs::read_to_string(path).expect("assets_b64.rs readable");
+fn load_consts(text: &str) -> Vec<(String, String)> {
     let mut out = vec![];
-    let mut rest = text.as_str();
+    let mut rest = text;
     while let Some(i) = rest.find("pub const ") {
         let tail = &rest[i + 10..];
         let Some(cend) = tail.find("_B64") else { break };
@@ -59,14 +59,24 @@ const FILES: &[(&str, &str)] = &[
     ("LAUNCHER21_BRAND_ZIP", "launcher21-brand.zip"),
 ];
 
+const PARTS: &[&str] = &[
+    "assets_b64.rs", "assets_b64b.rs", "assets_b64c.rs", "assets_b64d.rs",
+];
+
 fn main() {
-    println!("cargo:rerun-if-changed=src/assets_b64.rs");
+    let src_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+    for p in PARTS {
+        println!("cargo:rerun-if-changed=src/{p}");
+    }
     let dir = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("assets");
     std::fs::create_dir_all(&dir).unwrap();
-    let src = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
-        .join("src").join("assets_b64.rs");
-    let consts = load_consts(&src);
-    assert!(!consts.is_empty(), "no assets parsed from assets_b64.rs");
+    let mut text = String::new();
+    for p in PARTS {
+        text.push_str(&std::fs::read_to_string(src_dir.join(p))
+            .unwrap_or_else(|e| panic!("{p} readable: {e}")));
+    }
+    let consts = load_consts(&text);
+    assert_eq!(consts.len(), FILES.len(), "expected all 13 assets parsed from assets_b64* parts");
     for (name, b64) in consts {
         let Some((_, file)) = FILES.iter().find(|(k, _)| *k == name) else { continue };
         let p = dir.join(file);
