@@ -10,7 +10,7 @@ pub struct Net {
 impl Net {
     pub fn new() -> Self {
         let agent = ureq::AgentBuilder::new()
-            .user_agent("launcher21/5.0 (Rust; linux+windows)")
+            .user_agent("launcher21/5.1 (Rust; linux+windows)")
             .timeout_connect(Duration::from_secs(20))
             .timeout_read(Duration::from_secs(120))
             .timeout_write(Duration::from_secs(120))
@@ -47,11 +47,19 @@ impl Net {
     /// Download to file with progress callback (done, total). Retries x3.
     pub fn http_download(&self, url: &str, dest: &Path, label: &str,
                          progress: &dyn Fn(f64, &str)) -> Result<(), String> {
+        self.http_download_headers(url, dest, label, &[], progress)
+    }
+
+    /// Download with extra request headers (e.g. CurseForge x-api-key). Retries x3.
+    pub fn http_download_headers(&self, url: &str, dest: &Path, label: &str,
+                                 headers: &[(&str, &str)],
+                                 progress: &dyn Fn(f64, &str)) -> Result<(), String> {
         if let Some(par) = dest.parent() { crate::util::mkdir_p(par); }
         let mut last_err = String::new();
         for _attempt in 0..3 {
             let mut req = self.agent.get(url);
-            req = req.set("User-Agent", "launcher21/5.0");
+            for (k, v) in headers { req = req.set(k, v); }
+            req = req.set("User-Agent", "launcher21/5.1");
             match req.call() {
                 Ok(mut r) => {
                     let total = r.header("Content-Length")

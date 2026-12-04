@@ -1,4 +1,4 @@
-// java.rs — find / download Java (Adoptium Temurin JDK), used by horizon-prepare and Java mode
+// java.rs — find / download Java (Adoptium Temurin JRE), used by horizon-prepare and Java mode
 use crate::core::*;
 use crate::net::Net;
 use crate::util::*;
