@@ -1,0 +1,24 @@
+[package]
+name = "launcher21"
+version = "5.0.0"
+edition = "2021"
+description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
+[profile.release]
+opt-level = 2
+codegen-units = 16
+panic = "unwind"
+strip = true
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json", "gzip"] }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+tar = "0.4"
+flate2 = "1"
