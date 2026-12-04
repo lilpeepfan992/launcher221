@@ -52,6 +52,8 @@ const FILES: &[(&str, &str)] = &[
     ("BLOCK_SETTINGS_PNG", "block_settings.png"),
     ("BLOCK_HOME_PNG", "block_home.png"),
     ("BLOCK_FOLDER_PNG", "block_folder.png"),
+    ("BLOCK_MODS_PNG", "block_mods.png"),
+    ("BLOCK_SHADERS_PNG", "block_shaders.png"),
     ("BANNER_PNG", "banner.png"),
     ("LAUNCHER21_ICON_PNG", "launcher21_icon.png"),
     ("LAUNCHER21_BRAND_ZIP", "launcher21-brand.zip"),
