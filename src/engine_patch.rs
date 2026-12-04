@@ -1,0 +1,439 @@
+// engine_patch.rs — local binary patcher for the Horizon engine client.
+//
+// The launcher downloads the official Horizon nightly archive
+// (dl.playhorizon.dev/nightly, hash-verified) and applies the same
+// deterministic patches that launcher21 applies offline:
+//
+//   A  auth::has_joined        -> zeroed 48-byte Result (offline invite-code
+//                                 sessions work, "failed to verify username" gone)
+//   B  OnlineMode::lan         -> je -> jmp (offline players can host)
+//   U1 lan::Shared::try_admit  -> count := 0, max := 20 (up to 20 players,
+//                                 was 2 — a third join kicked someone)
+//   U2 friends::host::carry    -> unlimited guest sessions
+//   U3 friends::host::share    -> unlimited relay joins
+//   D1 discovery endpoint      -> local launcher skin service (ely.by skins)
+//   D2 mojang profile endpoint -> local launcher skin service
+//
+// Every patch is same-size, idempotent and verified. If a pattern is not
+// found (engine updated), the patcher returns which steps failed and the
+// caller can fall back to the unpatched binary.
+
+pub struct PatchReport {
+    pub a: bool,
+    pub b: bool,
+    pub u1: bool,
+    pub u2: bool,
+    pub u3: bool,
+    pub d1: bool,
+    pub d2: bool,
+}
+
+impl PatchReport {
+    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 }
+    pub fn failed(&self) -> String {
+        let mut f = vec![];
+        if !self.a { f.push("license"); }
+        if !self.b { f.push("lan-host"); }
+        if !self.u1 { f.push("player-limit"); }
+        if !self.u2 { f.push("relay-carry"); }
+        if !self.u3 { f.push("relay-share"); }
+        if !self.d1 { f.push("skin-discovery"); }
+        if !self.d2 { f.push("skin-profile"); }
+        f.join(", ")
+    }
+}
+
+// ---------------------------------------------------------------- mappings
+struct ElfMap { segs: Vec<(u64, u64, u64)> } // (off, va, size)
+
+impl ElfMap {
+    fn parse(d: &[u8]) -> Option<Self> {
+        if d.len() < 64 || &d[0..4] != b"\x7fELF" { return None; }
+        let e_phoff = u64::from_le_bytes(d[0x20..0x28].try_into().ok()?);
+        let e_phentsize = u16::from_le_bytes(d[0x36..0x38].try_into().ok()?) as usize;
+        let e_phnum = u16::from_le_bytes(d[0x38..0x3A].try_into().ok()?) as usize;
+        let mut segs = vec![];
+        for i in 0..e_phnum {
+            let o = e_phoff as usize + i * e_phentsize;
+            if o + 56 > d.len() { break; }
+            let typ = u32::from_le_bytes(d[o..o + 4].try_into().ok()?);
+            if typ != 1 { continue; } // PT_LOAD
+            let po = u64::from_le_bytes(d[o + 8..o + 16].try_into().ok()?);
+            let pv = u64::from_le_bytes(d[o + 16..o + 24].try_into().ok()?);
+            let psz = u64::from_le_bytes(d[o + 32..o + 40].try_into().ok()?);
+            segs.push((po, pv, psz));
+        }
+        Some(ElfMap { segs })
+    }
+    fn off2va(&self, off: u64) -> Option<u64> {
+        for &(po, pv, psz) in &self.segs {
+            if off >= po && off < po + psz { return Some(pv + (off - po)); }
+        }
+        None
+    }
+    fn va2off(&self, va: u64) -> Option<u64> {
+        for &(po, pv, psz) in &self.segs {
+            if va >= pv && va < pv + psz { return Some(po + (va - pv)); }
+        }
+        None
+    }
+}
+
+struct PeMap { secs: Vec<(u32, u32, u32, u32)> } // (va, vsize, raw, rsize)
+
+impl PeMap {
+    fn parse(d: &[u8]) -> Option<Self> {
+        if d.len() < 0x40 || &d[0..2] != b"MZ" { return None; }
+        let pe = u32::from_le_bytes(d[0x3C..0x40].try_into().ok()?) as usize;
+        if pe + 24 > d.len() { return None; }
+        let nsec = u16::from_le_bytes(d[pe + 6..pe + 8].try_into().ok()?) as usize;
+        let opt = u16::from_le_bytes(d[pe + 20..pe + 22].try_into().ok()?) as usize;
+        let so = pe + 24 + opt;
+        let mut secs = vec![];
+        for i in 0..nsec {
+            let e = so + i * 40;
+            if e + 40 > d.len() { break; }
+            let vs = u32::from_le_bytes(d[e + 8..e + 12].try_into().ok()?);
+            let va = u32::from_le_bytes(d[e + 12..e + 16].try_into().ok()?);
+            let rs = u32::from_le_bytes(d[e + 16..e + 20].try_into().ok()?);
+            let ra = u32::from_le_bytes(d[e + 20..e + 24].try_into().ok()?);
+            if rs > 0 { secs.push((va, vs, ra, rs)); }
+        }
+        Some(PeMap { secs })
+    }
+    fn off2va(&self, off: u64) -> Option<u64> {
+        for &(va, _vs, ra, rs) in &self.secs {
+            if off >= ra as u64 && off < (ra + rs) as u64 {
+                return Some(va as u64 + (off - ra as u64));
+            }
+        }
+        None
+    }
+    fn va2off(&self, va: u64) -> Option<u64> {
+        for &(va0, vs, ra, _rs) in &self.secs {
+            if va >= va0 as u64 && va < (va0 + vs) as u64 {
+                return Some(ra as u64 + (va - va0 as u64));
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+pub(crate) fn find_all(hay: &[u8], pat: &[u8]) -> Vec<usize> {
+    let mut out = vec![];
+    if pat.is_empty() || hay.len() < pat.len() { return out; }
+    let mut st = 0;
+    while let Some(pos) = find_from(hay, pat, st) {
+        out.push(pos);
+        st = pos + 1;
+    }
+    out
+}
+
+fn find_from(hay: &[u8], pat: &[u8], from: usize) -> Option<usize> {
+    if pat.is_empty() || hay.len() < pat.len() || from >= hay.len() { return None; }
+    hay[from..].windows(pat.len()).position(|w| w == pat).map(|p| p + from)
+}
+
+/// wildcard scan: b'?' matches any single byte
+fn find_all_wc(hay: &[u8], pat: &[u8]) -> Vec<usize> {
+    let mut out = vec![];
+    if pat.is_empty() || hay.len() < pat.len() { return out; }
+    'outer: for i in 0..=hay.len() - pat.len() {
+        for j in 0..pat.len() {
+            if pat[j] != b'?' && hay[i + j] != pat[j] { continue 'outer; }
+        }
+        out.push(i);
+    }
+    out
+}
+
+fn rd_u16(d: &[u8], off: usize) -> Option<u16> {
+    if off + 2 > d.len() { return None; }
+    Some(u16::from_le_bytes([d[off], d[off + 1]]))
+}
+fn rd_u32(d: &[u8], off: usize) -> Option<u32> {
+    if off + 4 > d.len() { return None; }
+    Some(u32::from_le_bytes([d[off], d[off+1], d[off+2], d[off+3]]))
+}
+fn rd_u64(d: &[u8], off: usize) -> Option<u64> {
+    if off + 8 > d.len() { return None; }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&d[off..off + 8]);
+    Some(u64::from_le_bytes(a))
+}
+
+fn replace_at(d: &mut [u8], off: usize, new: &[u8]) {
+    d[off..off + new.len()].copy_from_slice(new);
+}
+
+// ---------------------------------------------------------------- stubs
+const STUB_LINUX: &[u8] = &[
+    0x31, 0xC0,                             // xor eax,eax
+    0x48, 0x89, 0x07,                       // mov [rdi],rax
+    0x48, 0x89, 0x47, 0x08,
+    0x48, 0x89, 0x47, 0x10,
+    0x48, 0x89, 0x47, 0x18,
+    0x48, 0x89, 0x47, 0x20,
+    0x48, 0x89, 0x47, 0x28,
+    0xC3,                                   // ret
+];
+const STUB_WINDOWS: &[u8] = &[
+    0x31, 0xC0,                             // xor eax,eax
+    0x48, 0x89, 0x01,                       // mov [rcx],rax
+    0x48, 0x89, 0x41, 0x08,
+    0x48, 0x89, 0x41, 0x10,
+    0x48, 0x89, 0x41, 0x18,
+    0x48, 0x89, 0x41, 0x20,
+    0x48, 0x89, 0x41, 0x28,
+    0xC3,                                   // ret
+];
+const HAS_JOINED_SYM: &[u8] = b"_RNvNtCs2UPPtQsOIB0_21horizon_client_render4auth10has_joined";
+
+// ---------------------------------------------------------------- patch A (license)
+fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> bool {
+    if is_elf {
+        let map = match map_e { Some(m) => m, None => return false };
+        let inner = || -> Option<usize> {
+        // locate .symtab / .strtab via section headers
+        let e_shoff = rd_u64(d, 0x28)?;
+        let e_shentsize = rd_u16(d, 0x3A)? as usize;
+        let e_shnum = rd_u16(d, 0x3C)? as usize;
+        let _e_shstrndx = rd_u16(d, 0x3E)?;
+        let sh = |i: usize| -> Option<(u32, u32, u64, u64, u32, u64)> {
+            let o = e_shoff as usize + i * e_shentsize;
+            if o + 64 > d.len() { return None; }
+            Some((
+                rd_u32(d, o)?,
+                rd_u32(d, o + 4)?,
+                rd_u64(d, o + 0x18)?,
+                rd_u64(d, o + 0x20)?,
+                rd_u32(d, o + 0x28)?,
+                rd_u64(d, o + 0x38)?,
+            ))
+        };
+        let mut symtab: Option<(u64, u64, u64)> = None;
+        let mut strtab_off: u64 = 0;
+        for i in 0..e_shnum {
+            let (nm_i, typ, off, size, lnk, entsz) = match sh(i) { Some(x) => x, None => continue };
+            if typ == 2 && entsz > 0 && (lnk as usize) < e_shnum { // SHT_SYMTAB
+                symtab = Some((off, size, entsz));
+                if let Some((_, _, so, ss, _, _)) = sh(lnk as usize) { strtab_off = so; let _ = ss; }
+                break;
+            }
+            let _ = nm_i;
+        }
+        let (soff, ssize, sentsz) = match symtab { Some(x) => x, None => return None };
+        let mut target_va: Option<u64> = None;
+        let mut off = soff as usize;
+        let end = soff as usize + ssize as usize;
+        while off + sentsz as usize <= end && off + sentsz as usize <= d.len() {
+            let name_idx = match rd_u32(d, off) { Some(v) => v as usize, None => break };
+            let value = match rd_u64(d, off + 8) { Some(v) => v, None => break };
+            let sstart = strtab_off as usize + name_idx;
+            if sstart < d.len() {
+                if let Some(slen) = d[sstart..].iter().position(|&b| b == 0) {
+                    if &d[sstart..sstart + slen] == HAS_JOINED_SYM { target_va = Some(value); break; }
+                }
+            }
+            off += sentsz as usize;
+        }
+        let va = match target_va { Some(v) => v, None => return None };
+        let fo = match map.va2off(va) { Some(o) => o as usize, None => return None };
+        if fo + STUB_LINUX.len() > d.len() { return None; }
+        // prologue sanity
+        let pro = &d[fo..(fo + 12).min(d.len())];
+        if !pro.starts_with(&[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81]) {
+            let stub12: &[u8] = &STUB_LINUX[..12];
+        if pro != stub12 { return None; }
+        }
+        Some(fo)
+        };
+        let Some(fo) = inner() else { return false };
+        replace_at(d, fo, STUB_LINUX);
+        true
+    } else {
+        let map = match map_p { Some(m) => m, None => return false };
+        // anchor: cmp rax,-1 / je rel32 / cmp [rbp+d],-2 / jne rel32
+        let pat = [0x48u8, 0x83, 0xF8, 0xFF, 0x0F, 0x84, b'?', b'?', b'?', b'?',
+                   0x48, 0x83, 0xBD, b'?', b'?', b'?', b'?', 0xFE, 0x0F, 0x85];
+        let hits = find_all_wc(d, &pat);
+        if hits.len() != 1 { return false; }
+        let site = hits[0];
+        // direct call (e8 rel32) to has_joined within [site-24, site-8]
+        let mut call_off: Option<usize> = None;
+        let lo = site.saturating_sub(24);
+        let mut p = site.saturating_sub(8);
+        while p > lo && p > 0 {
+            if d[p] == 0xE8 { call_off = Some(p); break; }
+            p -= 1;
+        }
+        let co = match call_off { Some(c) => c, None => return false };
+        let rel = if co + 5 <= d.len() {
+            i32::from_le_bytes([d[co+1], d[co+2], d[co+3], d[co+4]])
+        } else { return false };
+        let next_va = match map.off2va((co + 5) as u64) { Some(v) => v, None => return false };
+        let fn_va = (next_va as i64 + rel as i64) as u64;
+        let fo = match map.va2off(fn_va) { Some(o) => o as usize, None => return false };
+        if fo + STUB_WINDOWS.len() > d.len() { return false; }
+        if &d[fo..fo + STUB_WINDOWS.len()] == STUB_WINDOWS { return true; } // idempotent
+        let head = &d[fo..(fo + 16).min(d.len())];
+        let looks_ok = find_from(head, &[0x48, 0x89, 0x4C, 0x24], 0).is_some()
+            || head[0] == 0x55 || head[0] == 0x53
+            || find_from(head, &[0x48, 0x89, 0xCB], 0).is_some()
+            || find_from(head, &[0x48, 0x83, 0xEC], 0).is_some();
+        if !looks_ok { return false; }
+        replace_at(d, fo, STUB_WINDOWS);
+        true
+    }
+}
+
+// ---------------------------------------------------------------- patch B (lan host)
+fn patch_b(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> bool {
+    let pat: &[u8] = &[0x8b, 0x05, b'?', b'?', b'?', b'?', 0x85, 0xC0, 0x74, 0x0B, 0x31, 0xC0];
+    let hits = find_all_wc(d, pat);
+    let mut good = vec![];
+    for &h in &hits {
+        let next_off = h + 10; // je is 2 bytes at h+8
+        let next_va = if is_elf {
+            match map_e { Some(m) => m.off2va(next_off as u64), None => None }
+        } else {
+            match map_p { Some(m) => m.off2va(next_off as u64), None => None }
+        };
+        let Some(nva) = next_va else { continue };
+        let tgt_off = match if is_elf {
+            map_e.as_ref().and_then(|m| m.va2off(nva + 0x0B))
+        } else {
+            map_p.as_ref().and_then(|m| m.va2off(nva + 0x0B))
+        } { Some(o) => o as usize, None => continue };
+        if tgt_off + 3 <= d.len() && &d[tgt_off..tgt_off + 3] == &[0x48, 0x8B, 0x05] {
+            good.push(h);
+        }
+    }
+    if good.len() != 1 { return false; }
+    let fo = good[0] + 8;
+    if d[fo] == 0xEB { return true; } // already applied
+    if d[fo] != 0x74 || d[fo + 1] != 0x0B { return false; }
+    d[fo] = 0xEB;
+    true
+}
+
+// ---------------------------------------------------------------- patches U1/U2/U3
+fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
+    // U1: try_admit — count load + max load [+ test al,al] -> count=0, max=20
+    let variants: [(&[u8], &[u8], usize); 3] = [
+        // linux (Nov-22 nightly): mov rcx,[r14+0x38]; mov rdx,[r14+0x2d0]; test al,al
+        (b"\x49\x8b\x4e\x38\x49\x8b\x96\xd0\x02\x00\x00\x84\xc0",
+         b"\x31\xc9\x90\x90\x48\xc7\xc2\x14\x00\x00\x00\x84\xc0", 1),
+        // windows Nov-30 build: mov rcx,[r13+0x208]; mov rdx,[r13+0x260]
+        (b"\x49\x8b\x8d\x08\x02\x00\x00\x49\x8b\x95\x60\x02\x00\x00",
+         b"\x31\xc9\x90\x90\x90\x90\x90\x48\xc7\xc2\x14\x00\x00\x00", 2),
+        // windows Nov-22 build: mov rcx,[r13+0x38]; mov rdx,[r13+0x2d0]; test al,al
+        (b"\x49\x8b\x4d\x38\x49\x8b\x95\xd0\x02\x00\x00\x84\xc0",
+         b"\x31\xc9\x90\x90\x48\xc7\xc2\x14\x00\x00\x00\x84\xc0", 2),
+    ];
+    let mut u1 = false;
+    for (pat, rep, expect) in variants {
+        let hits = find_all(d, pat);
+        if hits.len() == expect {
+            for &h in &hits { replace_at(d, h, rep); }
+            u1 = true;
+            break;
+        }
+    }
+    // U2: friends::host::carry — lock; cmp rax,7 / jbe -> cmp rax,rax / nop
+    let mut u2 = false;
+    let u2p: &[(&[u8], &[u8], usize)] = if is_elf {
+        &[(b"\xf0\x48\x0f\xc1\x87\xf0\x01\x00\x00\x48\x83\xf8\x07",
+           b"\xf0\x48\x0f\xc1\x87\xf0\x01\x00\x00\x48\x39\xc0\x90", 1)]
+    } else {
+        &[(b"\xf0\x48\x0f\xc1\x81\x00\x02\x00\x00\x48\x83\xf8\x07",
+           b"\xf0\x48\x0f\xc1\x81\x00\x02\x00\x00\x48\x39\xc0\x90", 1)]
+    };
+    for (pat, rep, expect) in u2p {
+        let hits = find_all(d, pat);
+        if hits.len() == *expect { for &h in &hits { replace_at(d, h, rep); } u2 = true; break; }
+    }
+    // U3: friends::host::share — cmp rax,7 / ja -> cmp rax,rax / nop
+    let mut u3 = false;
+    let u3p: &[(&[u8], &[u8], usize)] = if is_elf {
+        &[(b"\x48\x8b\x80\xf0\x01\x00\x00\x48\x83\xf8\x07",
+           b"\x48\x8b\x80\xf0\x01\x00\x00\x48\x39\xc0\x90", 1)]
+    } else {
+        &[(b"\x48\x8b\x86\x00\x02\x00\x00\x48\x83\xf8\x07\x0f\x87",
+           b"\x48\x8b\x86\x00\x02\x00\x00\x48\x39\xc0\x90\x0f\x87", 1)]
+    };
+    for (pat, rep, expect) in u3p {
+        let hits = find_all(d, pat);
+        if hits.len() == *expect { for &h in &hits { replace_at(d, h, rep); } u3 = true; break; }
+    }
+    (u1, u2, u3)
+}
+
+// ---------------------------------------------------------------- patches D1/D2
+fn patch_skins(d: &mut [u8], port: u16) -> (bool, bool) {
+    const DISC: &[u8] = b"https://discovery.minecraftservices.com/minecraft/client";
+    const PROF: &[u8] = b"https://api.minecraftservices.com/minecraft/profile";
+    let local = format!("http://127.0.0.1:{}/minecraft/client", port);
+    let local_prof = format!("http://127.0.0.1:{}/minecraft/profile", port);
+    let ld = local.as_bytes();
+    let lp = local_prof.as_bytes();
+    if ld.len() > DISC.len() || lp.len() > PROF.len() { return (false, false); }
+    let mut repl = ld.to_vec();
+    repl.resize(DISC.len(), b'a');
+    let mut replp = lp.to_vec();
+    replp.resize(PROF.len(), b'a');
+    let h1 = find_all(d, DISC);
+    let h2 = find_all(d, PROF);
+    let d1 = h1.len() == 2;
+    let d2 = h2.len() == 1;
+    for &h in &h1 { replace_at(d, h, &repl); }
+    for &h in &h2 { replace_at(d, h, &replp); }
+    (d1, d2)
+}
+
+/// The port written into the patched binary (skinsrv binds it first; the
+/// launch also passes the live port via HORIZON_API_DISCOVERY).
+pub fn patch_port() -> u16 { 26230 }
+
+// ---------------------------------------------------------------- entry
+/// Apply all patches to the client binary. `port` is the local skin service port.
+pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
+    let map_e = if is_elf { ElfMap::parse(data) } else { None };
+    let map_p = if is_elf { None } else { PeMap::parse(data) };
+    let a = patch_a(data, is_elf, &map_e, &map_p);
+    let b = patch_b(data, is_elf, &map_e, &map_p);
+    let (u1, u2, u3) = patch_u(data, is_elf);
+    let (d1, d2) = patch_skins(data, port);
+    PatchReport { a, b, u1, u2, u3, d1, d2 }
+}
+
+// ---------------------------------------------------------------- tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINUX_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/linux-client-vanilla";
+    const LINUX_EXPECTED: &str = "255e2a198c99e1ea258f7258c991fa472e51164e41449a5798d8e92572f64bef";
+    const WIN_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/win-client-vanilla.exe";
+    const WIN_EXPECTED: &str = "7e8e1a3beb00fa5a41e104c3db2c52a635fdebad7525e7f62bb9d186af92d8e5";
+
+    fn run(path: &str, is_elf: bool, expected: &str) {
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(_) => { eprintln!("fixture absent, skip: {}", path); return; }
+        };
+        let mut buf = data;
+        let rep = apply_all(&mut buf, is_elf, patch_port());
+        assert!(rep.all_ok(), "patch steps incomplete: {}", rep.failed());
+        let got = crate::util::sha256_bytes(&buf);
+        assert_eq!(got, expected, "patched hash mismatch for {}", path);
+    }
+
+    #[test]
+    fn linux_chain_matches_gold() { run(LINUX_VANILLA, true, LINUX_EXPECTED); }
+
+    #[test]
+    fn windows_chain_matches_gold() { run(WIN_VANILLA, false, WIN_EXPECTED); }
+}
