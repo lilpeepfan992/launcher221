@@ -39,8 +39,13 @@ impl AppSession {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum CatalogKind { Packs, Maps }
-impl CatalogKind { pub fn idx(&self) -> usize { match self { CatalogKind::Packs => 0, CatalogKind::Maps => 1 } } }
+pub enum CatalogKind { Packs, Maps, Mods, Shaders }
+impl CatalogKind {
+    pub fn idx(&self) -> usize {
+        match self { CatalogKind::Packs => 0, CatalogKind::Maps => 1,
+                     CatalogKind::Mods => 2, CatalogKind::Shaders => 3 }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CatalogItem {
@@ -112,7 +117,7 @@ pub struct Core {
     pub icon_pixels: HashMap<String, (Vec<u8>, [usize; 2])>,
     pub icon_failed: HashSet<String>,
     // catalogs
-    pub pages: [CatalogPage; 2],
+    pub pages: [CatalogPage; 4],
     pub echo_stdout: bool,
 }
 
@@ -146,6 +151,8 @@ impl Core {
             pages: [
                 CatalogPage::new(CatalogKind::Packs, "Resource Packs"),
                 CatalogPage::new(CatalogKind::Maps, "Maps"),
+                CatalogPage::new(CatalogKind::Mods, "Mods"),
+                CatalogPage::new(CatalogKind::Shaders, "Shaders"),
             ],
             echo_stdout,
         }
@@ -564,6 +571,10 @@ pub fn selftest(core: &SharedCore, net: &crate::net::Net, full: bool) -> i32 {
     match net.http_get("https://api.modrinth.com/v2/tag/category") {
         Ok(_) => say(core, "OK: network (api.modrinth.com)"),
         Err(e) => say(core, &format!("FAIL: network: {}", e)),
+    }
+    match crate::catalog::horizon_catalog(net) {
+        Ok(list) => say(core, &format!("OK: playhorizon.dev/mods catalog ({} entries)", list.len())),
+        Err(e) => say(core, &format!("WARN: playhorizon.dev catalog: {}", e)),
     }
     // ely.by profile lookup (nickname auth path)
     match crate::ely::profile_by_name(net, "Steve") {
