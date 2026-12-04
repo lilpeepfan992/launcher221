@@ -4,7 +4,8 @@
 //
 // Sources, in order:
 //   1. files already present in engine/ with a known-good patched hash
-//   2. official nightly archive: https://dl.playhorizon.dev/nightly/...
+//   2. launcher21's GitHub repository (engine/ folder):
+//      https://github.com/lilpeepfan992/launcher221
 //      ( Horizon is Minecraft: Java Edition 26.3 rewritten in Rust,
 //        https://github.com/horizon-rust/horizon — LGPL-3.0 )
 //
@@ -17,18 +18,18 @@ use crate::engine_patch::find_all;
 use std::io::Read;
 
 pub const REPO_URL: &str = "https://github.com/lilpeepfan992/launcher221";
-const CDN: &str = "https://dl.playhorizon.dev/nightly";
+const CDN: &str = "https://raw.githubusercontent.com/lilpeepfan992/launcher221/main/engine";
 
 // ---- pinned hashes ---------------------------------------------------------
 const LINUX_ARCHIVE_SHA: &str = "55b17afb54469b2075951b6085d99e8410319af52eb7426c141decb8d168cf7b";
 const WIN_ARCHIVE_SHA: &str = "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5";
 const LINUX_VANILLA_CLIENT_SHA: &str = "579585dd22fc9a23491fed12f1960220855311635b472561001522ee9d4941ab";
 const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0eabac324ad2d744e9cad83";
-/// accepted patched client hashes (cdn chain + legacy bundled build)
-const PATCHED_LINUX: &[&str] = &["255e2a198c99e1ea258f7258c991fa472e51164e41449a5798d8e92572f64bef"];
+/// accepted patched client hashes (v5.1: 20 players + offline sessions +
+/// ely.by skin service + local texture proxy D3/D4)
+const PATCHED_LINUX: &[&str] = &["e62c2a55538982fcc3be3e09f5b70ac7e3fd7c95dd15c26084955347a2f0c104"];
 const PATCHED_WIN: &[&str] = &[
-    "7e8e1a3beb00fa5a41e104c3db2c52a635fdebad7525e7f62bb9d186af92d8e5",   // cdn nov-22 chain
-    "068238ae39d9136af037d70175bae8018ef0f97313468ff5b66ffdc3dfa9b7c8",   // legacy nov-30 bundled
+    "d3fb86388c6da707155ea12ba6d0e8ae45b224b8c70caddec767d49fa609f179",   // v5.1 chain
 ];
 const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the real one via env
 
