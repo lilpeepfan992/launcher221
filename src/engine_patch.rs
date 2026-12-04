@@ -13,6 +13,8 @@
 //   U3 friends::host::share    -> unlimited relay joins
 //   D1 discovery endpoint      -> local launcher skin service (ely.by skins)
 //   D2 mojang profile endpoint -> local launcher skin service
+//   D3 texture template https   -> local texture proxy (ely.by skins in game)
+//   D4 texture template http    -> local texture proxy
 //
 // Every patch is same-size, idempotent and verified. If a pattern is not
 // found (engine updated), the patcher returns which steps failed and the
@@ -26,10 +28,12 @@ pub struct PatchReport {
     pub u3: bool,
     pub d1: bool,
     pub d2: bool,
+    pub d3: bool,
+    pub d4: bool,
 }
 
 impl PatchReport {
-    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 }
+    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 && self.d3 && self.d4 }
     pub fn failed(&self) -> String {
         let mut f = vec![];
         if !self.a { f.push("license"); }
@@ -39,6 +43,7 @@ impl PatchReport {
         if !self.u3 { f.push("relay-share"); }
         if !self.d1 { f.push("skin-discovery"); }
         if !self.d2 { f.push("skin-profile"); }
+        if !self.d3 || !self.d4 { f.push("skin-textures"); }
         f.join(", ")
     }
 }
@@ -148,6 +153,7 @@ fn find_all_wc(hay: &[u8], pat: &[u8]) -> Vec<usize> {
     }
     out
 }
+
 
 fn rd_u16(d: &[u8], off: usize) -> Option<u16> {
     if off + 2 > d.len() { return None; }
@@ -393,6 +399,31 @@ fn patch_skins(d: &mut [u8], port: u16) -> (bool, bool) {
     (d1, d2)
 }
 
+// ---------------------------------------------------------------- patches D3/D4
+/// The engine downloads player textures ONLY from textures.minecraft.net
+/// templates. Patch both templates so every texture request lands on the
+/// local skin service (which proxies ely.by skins and Mojang textures).
+/// Same-size in-place replacement; the engine's {textureId} placeholder
+/// stays intact, the padding ('z', never a hex digit) is stripped server-side.
+fn patch_textures(d: &mut [u8]) -> (bool, bool) {
+    const HTTPS: &[u8] = b"https://textures.minecraft.net/texture/"; // 40
+    const HTTP: &[u8] = b"http://textures.minecraft.net/texture/";  // 39
+    let mk = |total: usize| -> Vec<u8> {
+        let mut v = b"http://127.0.0.1:26230/t/".to_vec(); // 25
+        while v.len() < total { v.push(b'z'); }
+        v
+    };
+    let mut d3 = false;
+    let h1 = find_all(d, HTTPS);
+    if h1.is_empty() { d3 = true; }               // already patched
+    else if h1.len() == 1 { replace_at(d, h1[0], &mk(HTTPS.len())); d3 = true; }
+    let mut d4 = false;
+    let h2 = find_all(d, HTTP);
+    if h2.is_empty() { d4 = true; }               // already patched
+    else if h2.len() == 1 { replace_at(d, h2[0], &mk(HTTP.len())); d4 = true; }
+    (d3, d4)
+}
+
 /// The port written into the patched binary (skinsrv binds it first; the
 /// launch also passes the live port via HORIZON_API_DISCOVERY).
 pub fn patch_port() -> u16 { 26230 }
@@ -406,7 +437,8 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let b = patch_b(data, is_elf, &map_e, &map_p);
     let (u1, u2, u3) = patch_u(data, is_elf);
     let (d1, d2) = patch_skins(data, port);
-    PatchReport { a, b, u1, u2, u3, d1, d2 }
+    let (d3, d4) = patch_textures(data);
+    PatchReport { a, b, u1, u2, u3, d1, d2, d3, d4 }
 }
 
 // ---------------------------------------------------------------- tests
@@ -415,9 +447,9 @@ mod tests {
     use super::*;
 
     const LINUX_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/linux-client-vanilla";
-    const LINUX_EXPECTED: &str = "255e2a198c99e1ea258f7258c991fa472e51164e41449a5798d8e92572f64bef";
+    const LINUX_EXPECTED: &str = "e62c2a55538982fcc3be3e09f5b70ac7e3fd7c95dd15c26084955347a2f0c104";
     const WIN_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/win-client-vanilla.exe";
-    const WIN_EXPECTED: &str = "7e8e1a3beb00fa5a41e104c3db2c52a635fdebad7525e7f62bb9d186af92d8e5";
+    const WIN_EXPECTED: &str = "d3fb86388c6da707155ea12ba6d0e8ae45b224b8c70caddec767d49fa609f179";
 
     fn run(path: &str, is_elf: bool, expected: &str) {
         let data = match std::fs::read(path) {
