@@ -1,0 +1,83 @@
+name: sync-engine
+
+# Downloads the official Horizon engine archives (hash-verified) and commits
+# them into engine/ so launcher21 downloads the engine strictly from this
+# repository. Runs automatically when this workflow file is added/changed,
+# and can be re-run manually from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/sync-engine.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify engine archives
+        run: |
+          mkdir -p engine
+          curl -fL --retry 3 -o engine/horizon-linux-x86_64.tar.gz \
+            https://dl.playhorizon.dev/nightly/horizon-linux-x86_64.tar.gz
+          curl -fL --retry 3 -o engine/horizon-windows-x64.zip \
+            https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip
+          echo "55b17afb54469b2075951b6085d99e8410319af52eb7426c141decb8d168cf7b  engine/horizon-linux-x86_64.tar.gz" | sha256sum -c -
+          echo "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5  engine/horizon-windows-x64.zip" | sha256sum -c -
+          ls -la engine
+
+      - name: Commit archives to the repository
+        run: |
+          git config user.name "engine-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add engine
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "engine: add Horizon nightly archives (linux + windows)"
+            git push
+          finame: sync-engine
+
+# Downloads the official Horizon engine archives (hash-verified) and commits
+# them into engine/ so launcher21 downloads the engine strictly from this
+# repository. Runs automatically when this workflow file is added/changed,
+# and can be re-run manually from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/sync-engine.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify engine archives
+        run: |
+          mkdir -p engine
+          curl -fL --retry 3 -o engine/horizon-linux-x86_64.tar.gz \
+            https://dl.playhorizon.dev/nightly/horizon-linux-x86_64.tar.gz
+          curl -fL --retry 3 -o engine/horizon-windows-x64.zip \
+            https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip
+          echo "55b17afb54469b2075951b6085d99e8410319af52eb7426c141decb8d168cf7b  engine/horizon-linux-x86_64.tar.gz" | sha256sum -c -
+          echo "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5  engine/horizon-windows-x64.zip" | sha256sum -c -
+          ls -la engine
+
+      - name: Commit archives to the repository
+        run: |
+          git config user.name "engine-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add engine
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "engine: add Horizon nightly archives (linux + windows)"
+            git push
+          fi
