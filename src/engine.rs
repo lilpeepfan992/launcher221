@@ -107,10 +107,9 @@ const BRAND_PACK_NAME: &str = "launcher21-brand.zip";
 fn ensure_brand_pack(core: &SharedCore) {
     let rp_dir = core.lock().unwrap().paths.rp_dir.clone();
     let dest = rp_dir.join(BRAND_PACK_NAME);
-    if !dest.is_file() {
-        write_file(&dest, BRAND_PACK);
-        say(core, "Brand pack installed: resourcepacks/launcher21-brand.zip");
-    }
+    // always rewrite: v5.1.3 rebrands the in-game title screen (creeper
+    // design) and older installs keep the old pack file otherwise
+    write_file(&dest, BRAND_PACK);
     let options = core.lock().unwrap().paths.game_dir.join("options.txt");
     let want_line = format!("resourcePacks:[\"vanilla\",\"file/{}\"]", BRAND_PACK_NAME);
     match read_text(&options) {
@@ -158,6 +157,31 @@ fn ensure_brand_pack(core: &SharedCore) {
 }
 
 // ---------------------------------------------------------------- probe + horizon client
+/// Make the patched client point at the LIVE skinsrv port. The engine binary
+/// carries the skin-service port baked in at download time (26230); if that
+/// port was taken on this machine (another launcher copy, a Windows reserved
+/// port range), the skin service silently binds another one and skins of all
+/// players stop loading. Rewriting the 5-digit port in place is same-size.
+fn repoint_client_port(core: &SharedCore, port: u16) {
+    let client_bin = {
+        let c = core.lock().unwrap();
+        c.paths.client_bin.clone()
+    };
+    let Ok(mut data) = std::fs::read(&client_bin) else { return };
+    let cur = match crate::engine_patch::current_embedded_port(&data) {
+        Some(p) => p,
+        None => return, // not patched / unknown layout — nothing to do
+    };
+    if cur == port { return; }
+    if !crate::engine_patch::repoint_port(&mut data, port) {
+        say(core, &format!("Warning: could not repoint the engine to skin service port {}", port));
+        return;
+    }
+    if write_file(&client_bin, &data) {
+        say(core, &format!("Engine skin service repointed to port {} (was {})", port, cur));
+    }
+}
+
 pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     let (client_bin, game_dir, logs_dir) = {
         let c = core.lock().unwrap();
@@ -188,7 +212,11 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     // ALL ely.by skins (own + friends) render inside the game, even offline
     let port = { let c = core.lock().unwrap(); c.skinsrv_port };
     if port > 0 {
+        // first: rewrite the port baked into the patched binary (fixes skins
+        // when 26230 was busy and the service bound another port)
+        repoint_client_port(core, port);
         cmd.env("HORIZON_API_DISCOVERY", format!("http://127.0.0.1:{}/minecraft/client", port));
+        say(core, &format!("Skin service: 127.0.0.1:{} (ely.by skins for all players)", port));
     }
 
     say(core, "Starting the game engine...");
