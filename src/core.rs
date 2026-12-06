@@ -79,7 +79,8 @@ pub struct CatalogPage {
 impl CatalogPage {
     pub fn new(kind: CatalogKind, title: &str) -> Self {
         CatalogPage { kind, title: title.into(), query: String::new(),
-            sort: "relevance".into(), categories: vec![], results: vec![], total: 0, offset: 0,
+            sort: "relevance".into(), categories: vec![], results: vec![], total: 0,
+            offset: 0,
             page_num: 1, pages: 1, loading: false, error: String::new(),
             request_id: 0, searched_once: false }
     }
@@ -565,7 +566,10 @@ pub fn selftest(core: &SharedCore, net: &crate::net::Net, full: bool) -> i32 {
         let mut c = core.lock().unwrap();
         if !c.paths.client_bin.is_file() { c.say("FAIL: engine/client not found"); return 1; }
         if !c.paths.prepare_bin.is_file() { c.say("FAIL: engine/prepare not found"); return 1; }
-        c.say("OK: engine/client and engine/prepare found");
+        let parity = c.paths.bin_dir.join("mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java");
+        if !parity.is_file() { c.say("FAIL: engine/mods parity sources missing"); return 1; }
+        if !c.paths.bin_dir.join("exporters/manifest.json").is_file() { c.say("FAIL: engine/exporters bundle missing"); return 1; }
+        c.say("OK: engine layout complete (client, prepare, mods/, exporters/)");
     }
     // net
     match net.http_get("https://api.modrinth.com/v2/tag/category") {
