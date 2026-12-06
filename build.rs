@@ -61,6 +61,7 @@ const FILES: &[(&str, &str)] = &[
 
 const PARTS: &[&str] = &[
     "assets_b64.rs", "assets_b64b.rs", "assets_b64c.rs", "assets_b64d.rs",
+    "assets_b64e.rs",
 ];
 
 fn main() {
@@ -76,8 +77,18 @@ fn main() {
             .unwrap_or_else(|e| panic!("{p} readable: {e}")));
     }
     let consts = load_consts(&text);
-    assert_eq!(consts.len(), FILES.len(), "expected all 13 assets parsed from assets_b64* parts");
+    // Later parts override earlier ones (assets_b64e.rs carries the current
+    // LAUNCHER21_BRAND_ZIP; a clone that still has the older brand-zip const
+    // inside assets_b64c.rs is tolerated — the last definition wins).
+    let mut dedup: Vec<(String, String)> = Vec::new();
     for (name, b64) in consts {
+        match dedup.iter().position(|(n, _)| *n == name) {
+            Some(i) => dedup[i] = (name, b64),
+            None => dedup.push((name, b64)),
+        }
+    }
+    assert_eq!(dedup.len(), FILES.len(), "expected all 13 assets parsed from assets_b64* parts");
+    for (name, b64) in dedup {
         let Some((_, file)) = FILES.iter().find(|(k, _)| *k == name) else { continue };
         let p = dir.join(file);
         std::fs::write(&p, b64decode(&b64)).expect("write asset");
