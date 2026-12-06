@@ -82,6 +82,8 @@ enum Action {
     PageSearch { kind: CatalogKind },
     ToggleCat { kind: CatalogKind, cat: String, query: String, sort: String },
     Install { kind: CatalogKind, item: CatalogItem },
+    InstallLocal(std::path::PathBuf),
+    PickFile { kind: usize },
     SetPage(usize),
     SetWindow { w: u32, h: u32, fs: bool, mem: u32 },
     SetJavaHome(String),
@@ -97,6 +99,54 @@ enum Action {
 }
 
 // ---------------------------------------------------------------- app
+/// Built-in file picker (zero native dependencies, works on Windows and Linux).
+struct FilePicker {
+    kind: usize,          // catalog tab index the pick is for
+    dir: std::path::PathBuf,
+    entries: Vec<(String, bool)>, // (name, is_dir)
+    filter: &'static [&'static str],
+    selected: Option<std::path::PathBuf>,
+}
+
+impl FilePicker {
+    const FILTER_ALL: &[&str] = &["zip", "hmod", "hshader", "jar"];
+
+    fn new(kind: usize) -> Self {
+        let dir = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let mut p = FilePicker { kind, dir, entries: vec![], filter: FilePicker::FILTER_ALL, selected: None };
+        p.rescan();
+        p
+    }
+
+    fn rescan(&mut self) {
+        let mut dirs: Vec<String> = vec![];
+        let mut files: Vec<String> = vec![];
+        let rd = std::fs::read_dir(&self.dir);
+        if let Ok(rd) = rd {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') { continue; }
+                let is_dir = e.path().is_dir();
+                if is_dir { dirs.push(name); }
+                else {
+                    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+                    if self.filter.is_empty() || self.filter.contains(&ext.as_str()) { files.push(name); }
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        self.entries = dirs.into_iter().map(|d| (d, true)).collect();
+        self.entries.extend(files.into_iter().map(|f| (f, false)));
+    }
+
+    /// root entries when the current dir is not listable (e.g. Windows drives)
+    fn is_root_like(&self) -> bool { std::fs::read_dir(&self.dir).is_err() }
+}
+
 pub struct App {
     pub core: SharedCore,
     pub net: Net,
@@ -110,6 +160,10 @@ pub struct App {
     pub skin_url_field: String,
     pub skin_path_field: String,
     pub skin_nick_field: String,
+    // content tabs: catalog mode (false = manual file install, the default)
+    pub cat_mode: [bool; 4],
+    pub local_path: [String; 4],
+    pub picker: Option<FilePicker>,
 }
 
 /// start_page: for tests and power users (launcher21 --page 3)
@@ -193,7 +247,9 @@ impl App {
         }
         App { core, net, echo, page: start_page, centered: false, center_tries: 0, tex,
             auth_login: String::new(), auth_password: String::new(),
-            skin_url_field: String::new(), skin_path_field: String::new(), skin_nick_field: String::new() }
+            skin_url_field: String::new(), skin_path_field: String::new(), skin_nick_field: String::new(),
+            cat_mode: [false; 4], local_path: [String::new(), String::new(), String::new(), String::new()],
+            picker: None }
     }
 
     fn ensure_centered(&mut self, ctx: &egui::Context) {
@@ -341,6 +397,16 @@ impl eframe::App for App {
             }
         });
 
+        // ---------------- file picker window (built-in, zero native deps)
+        let mut picked: Option<(usize, std::path::PathBuf)> = None;
+        if self.picker.is_some() {
+            self.ui_file_picker(ctx, &mut picked);
+        }
+        if let Some((kind, path)) = picked {
+            self.local_path[kind] = path.to_string_lossy().into_owned();
+            actions.push(Action::InstallLocal(path));
+        }
+
         // ---------------- run queued actions (no locks held here)
         for a in actions { self.run_action(a); }
 
@@ -392,6 +458,8 @@ impl App {
                 run_job(self.core.clone(), self.net.clone(), self.echo, Job::Search(kind));
             }
             Action::Install { kind, item } => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Install(kind, item)),
+            Action::InstallLocal(p) => run_job(self.core.clone(), self.net.clone(), self.echo, Job::InstallLocal(p)),
+            Action::PickFile { kind } => self.picker = Some(FilePicker::new(kind)),
             Action::SetPage(p) => self.page = p,
             Action::SetWindow { w, h, fs, mem } => {
                 if let Ok(mut c) = self.core.lock() {
@@ -647,11 +715,7 @@ impl App {
 
     // ------------------------------------------------------------- catalogs
     fn ui_catalog(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>, kind: CatalogKind) {
-        let pg = &s.pages[kind.idx()];
-        // auto-search on first open
-        if !pg.searched_once && !pg.loading && pg.request_id == 0 && pg.results.is_empty() {
-            actions.push(Action::PageSearch { kind: kind.clone() });
-        }
+        let idx = kind.idx();
         ui.add_space(8.0_f32);
         let heading_icon = match kind {
             CatalogKind::Packs => "packs", CatalogKind::Maps => "maps",
@@ -661,9 +725,36 @@ impl App {
             if let Some(t) = self.tex.get(heading_icon) {
                 ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(26.0_f32)));
             }
-            ui.heading(pg.title.clone());
+            ui.heading(pg_title(&kind));
         });
         ui.separator();
+
+        // ---------------- mode switch: manual (default) / catalog download
+        let download_label = match kind {
+            CatalogKind::Mods => "Download mods",
+            CatalogKind::Packs => "Download resource packs",
+            CatalogKind::Maps => "Download maps",
+            CatalogKind::Shaders => "Download shaders",
+        };
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!self.cat_mode[idx], RichText::new("Load your own file").strong())
+                .clicked() { self.cat_mode[idx] = false; }
+            if ui.selectable_label(self.cat_mode[idx], RichText::new(download_label).strong())
+                .clicked() { self.cat_mode[idx] = true; }
+        });
+        ui.separator();
+
+        if !self.cat_mode[idx] {
+            self.ui_manual_install(ui, s, actions, kind);
+            return;
+        }
+
+        // ---------------- catalog download mode (search UI as before)
+        let pg = &s.pages[idx];
+        // auto-search on first open
+        if !pg.searched_once && !pg.loading && pg.request_id == 0 && pg.results.is_empty() {
+            actions.push(Action::PageSearch { kind: kind.clone() });
+        }
 
         // search row — stable layout, explicit widget ids (keyboard focus never jumps)
         let mut q = pg.query.clone();
@@ -795,6 +886,151 @@ impl App {
         });
     }
 
+    // ------------------------------------------------- manual content install
+    fn ui_manual_install(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>, kind: CatalogKind) {
+        let idx = kind.idx();
+        let hint = match kind {
+            CatalogKind::Mods => "Drop or pick a mod file: .hmod, .hshader, .jar, or a zip — it lands in game/horizon-mods/",
+            CatalogKind::Packs => "Drop or pick a resource pack .zip (with pack.mcmeta) — it lands in game/resourcepacks/",
+            CatalogKind::Maps => "Drop or pick a world .zip (with level.dat) — it is unpacked into game/saves/",
+            CatalogKind::Shaders => "Drop or pick a shader pack: .hshader, .zip (with shaders/) — it lands in game/horizon-mods/",
+        };
+        // drag & drop zone (egui receives dropped files on all desktops)
+        let (hovered, dropped) = ui.ctx().input(|i|
+            (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
+        let zone_h = 96.0_f32;
+        let zone_w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(zone_w, zone_h), egui::Sense::hover());
+        let hovered_here = !hovered.is_empty();
+        let fill = if hovered_here { Color32::from_rgb(46, 66, 46) } else { COL_CARD };
+        let stroke = egui::Stroke::new(if hovered_here { 2.0_f32 } else { 1.0_f32 },
+            if hovered_here { COL_ACCENT } else { Color32::from_rgb(70, 75, 84) });
+        ui.painter().rect(rect, 8.0_f32, fill, stroke, egui::StrokeKind::Inside);
+        if hovered_here {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        }
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+            if hovered_here { "Drop to install!" }
+                else { "Drag & drop a file here (or use the buttons below)" },
+            egui::TextStyle::Body.resolve(ui.style()), 
+            if hovered_here { COL_ACCENT } else { COL_TEXT_DIM });
+        let _ = resp;
+        for f in &dropped {
+            if let Some(p) = &f.path { actions.push(Action::InstallLocal(p.clone())); }
+        }
+        ui.add_space(4.0_f32);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Open file...").strong())).clicked() {
+                actions.push(Action::PickFile { kind: idx });
+            }
+            let mut path = self.local_path[idx].clone();
+            let r = ui.add(egui::TextEdit::singleline(&mut path)
+                .id(egui::Id::new(format!("local_path_{}", idx)))
+                .hint_text("full path to the file (.zip / .hmod / .hshader / .jar)")
+                .desired_width(ui.available_width() - 90.0_f32));
+            self.local_path[idx] = path;
+            let install_now = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.add(egui::Button::new(RichText::new("Install").strong())
+                    .fill(COL_ACCENT_DARK)).clicked();
+            if install_now {
+                let p = self.local_path[idx].trim().to_string();
+                if !p.is_empty() { actions.push(Action::InstallLocal(std::path::PathBuf::from(p))); }
+            }
+        });
+        ui.label(RichText::new(hint).small().color(COL_TEXT_DIM));
+        ui.label(RichText::new("Installed files go into the game folder automatically — the log on the Play page shows the result.")
+            .small().color(COL_TEXT_DIM));
+        let _ = s;
+    }
+
+    // ------------------------------------------------------------- file picker
+    fn ui_file_picker(&mut self, ctx: &egui::Context, picked: &mut Option<(usize, std::path::PathBuf)>) {
+        let Some(pk) = self.picker.as_mut() else { return };
+        let mut open = true;
+        let mut go_up = false;
+        let mut enter: Option<String> = None;
+        let mut close_now = false;
+        let kind = pk.kind;
+        egui::Window::new(RichText::new("Open file").strong())
+            .open(&mut open)
+            .default_width(560.0_f32)
+            .default_height(420.0_f32)
+            .show(ctx, |ui| {
+                // current dir + quick roots
+                ui.horizontal(|ui| {
+                    if ui.small_button("Up").clicked() { go_up = true; }
+                    if ui.small_button("Home").clicked() {
+                        if let Some(h) = std::env::var("USERPROFILE").ok()
+                            .or_else(|| std::env::var("HOME").ok()) {
+                            enter = Some(h);
+                        }
+                    }
+                    if ui.small_button("Drives").clicked() { enter = Some("/".into()); }
+                    ui.label(RichText::new(pk.dir.display().to_string())
+                        .small().monospace().color(COL_TEXT_DIM));
+                });
+                ui.separator();
+                // list
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    if pk.is_root_like() {
+                        // list drives on Windows / root on linux
+                        for d in candidate_roots() {
+                            if ui.add_sized([ui.available_width(), 22.0_f32],
+                                egui::Label::new(RichText::new(d.clone()).strong()).sense(egui::Sense::click())).clicked() {
+                                enter = Some(d);
+                            }
+                        }
+                        return;
+                    }
+                    let entries = pk.entries.clone();
+                    for (name, is_dir) in entries {
+                        let label = if is_dir { RichText::new(format!("{/}", name)).strong() }
+                                    else { RichText::new(name.clone()) };
+                        if ui.add_sized([ui.available_width(), 22.0_f32],
+                            egui::Label::new(label).sense(egui::Sense::click())).clicked() {
+                            if is_dir { enter = Some(name); }
+                            else { pk.selected = Some(pk.dir.join(&name)); }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let sel_txt = pk.selected.as_ref()
+                        .map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(if sel_txt.is_empty() { "nothing selected" } else { &sel_txt })
+                        .small().color(if sel_txt.is_empty() { COL_TEXT_DIM } else { COL_ACCENT }));
+                    if ui.add_enabled(pk.selected.is_some(),
+                        egui::Button::new(RichText::new("Open").strong().color(Color32::WHITE))
+                            .fill(COL_ACCENT_DARK)).clicked() {
+                        if let Some(p) = pk.selected.clone() {
+                            *picked = Some((kind, p));
+                        }
+                        close_now = true;
+                    }
+                });
+            });
+        // handle navigation outside the window closure (no double borrow)
+        if let Some(pk) = self.picker.as_mut() {
+            if go_up {
+                if let Some(par) = pk.dir.parent() {
+                    if !par.as_os_str().is_empty() { pk.dir = par.to_path_buf(); pk.selected = None; pk.rescan(); }
+                }
+            } else if let Some(name) = enter.take() {
+                if name == "/" || name.ends_with(':') || name.len() == 3 && name.ends_with(":\\") {
+                    pk.dir = std::path::PathBuf::from(&name);
+                } else {
+                    let candidate = pk.dir.join(&name);
+                    if candidate.is_dir() { pk.dir = candidate; }
+                    else if std::path::Path::new(&name).is_dir() { pk.dir = std::path::PathBuf::from(&name); }
+                    pk.selected = None;
+                }
+                pk.rescan();
+            }
+        }
+        if !open || close_now { self.picker = None; }
+    }
+
     // ------------------------------------------------------------- settings
     fn ui_settings(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>) {
         ui.add_space(8.0_f32);
@@ -868,5 +1104,30 @@ impl App {
 fn first_line(s: &str) -> String {
     let mut out = s.lines().next().unwrap_or("").to_string();
     if out.chars().count() > 110 { out = out.chars().take(110).collect::<String>() + "..."; }
+    out
+}
+
+fn pg_title(kind: &CatalogKind) -> &'static str {
+    match kind {
+        CatalogKind::Packs => "Resource Packs",
+        CatalogKind::Maps => "Maps",
+        CatalogKind::Mods => "Mods",
+        CatalogKind::Shaders => "Shaders",
+    }
+}
+
+/// Drives to show in the picker's "Drives" view: A..Z existing roots on
+/// Windows, "/" plus the data drive on linux.
+fn candidate_roots() -> Vec<String> {
+    let mut out = vec![];
+    if cfg!(windows) {
+        for c in b'A'..=b'Z' {
+            let root = format!("{}:\\", c as char);
+            let p = std::path::PathBuf::from(&root);
+            if p.is_dir() { out.push(root); }
+        }
+    } else {
+        out.push("/".to_string());
+    }
     out
 }
