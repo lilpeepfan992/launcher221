@@ -36,10 +36,10 @@ const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the 
 struct EngineSpec {
     archive_url: &'static str,
     archive_sha: &'static str,
+    prefix: &'static str, // top-level folder inside the archive
     client_member: &'static str,
     vanilla_client_sha: &'static str,
     patched: &'static [&'static str],
-    extra_members: &'static [(&'static str, &'static str)], // (member, dest rel to engine/)
 }
 
 fn spec() -> EngineSpec {
@@ -47,32 +47,19 @@ fn spec() -> EngineSpec {
         EngineSpec {
             archive_url: "horizon-windows-x64.zip",
             archive_sha: WIN_ARCHIVE_SHA,
+            prefix: "horizon-windows-x64/",
             client_member: "horizon-windows-x64/horizon-client.exe",
             vanilla_client_sha: WIN_VANILLA_CLIENT_SHA,
             patched: PATCHED_WIN,
-            extra_members: &[
-                ("horizon-windows-x64/horizon-prepare.exe", "prepare.exe"),
-                ("horizon-windows-x64/dxcompiler.dll", "dxcompiler.dll"),
-                ("horizon-windows-x64/research-lock.json", "research-lock.json"),
-                ("horizon-windows-x64/PLAY.txt", "PLAY.txt"),
-                ("horizon-windows-x64/LICENSE", "LICENSE"),
-            ],
         }
     } else {
         EngineSpec {
             archive_url: "horizon-linux-x86_64.tar.gz",
             archive_sha: LINUX_ARCHIVE_SHA,
+            prefix: "horizon-linux-x86_64/",
             client_member: "horizon-linux-x86_64/horizon-client",
             vanilla_client_sha: LINUX_VANILLA_CLIENT_SHA,
             patched: PATCHED_LINUX,
-            extra_members: &[
-                ("horizon-linux-x86_64/horizon-prepare", "prepare"),
-                ("horizon-linux-x86_64/horizon-wasm-std.wasm", "horizon-wasm-std.wasm"),
-                ("horizon-linux-x86_64/horizon-wasm-std.wasm", "wasm-std.wasm"),
-                ("horizon-linux-x86_64/research-lock.json", "research-lock.json"),
-                ("horizon-linux-x86_64/PLAY.txt", "PLAY.txt"),
-                ("horizon-linux-x86_64/LICENSE", "LICENSE"),
-            ],
         }
     }
 }
@@ -84,10 +71,53 @@ pub fn accepted_patched_hashes() -> Vec<&'static str> {
     v
 }
 
-/// Fast path check: engine files present and the client matches a known hash.
+/// Files that must exist in engine/ after extraction, relative to engine/.
+/// v5.1.2: horizon-prepare expects the full official release layout beside
+/// itself: every run hashes mods/horizon/.../VanillaHeightmapOracle.java into
+/// the resources manifest, validates the shipped exporters/ bundle against
+/// those sources, and reads crates/.../exporters.rs for the bundle key.
+/// A bare client+prepare install (v5.1.1) dies at prepare start with
+/// "os error 3" (path not found) on that .java file.
+const ENGINE_REQUIRED: &[&str] = &[
+    "research-lock.json",
+    "horizon-wasm-std.wasm",
+    "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java",
+    "exporters/manifest.json",
+];
+
+fn required_engine_files(exe: &str) -> Vec<&'static str> {
+    // the archive's platform decides the binary suffix (tests may extract a
+    // windows archive on linux and vice versa)
+    let mut v: Vec<&'static str> = vec![if exe.is_empty() { "prepare" } else { "prepare.exe" }];
+    if !exe.is_empty() { v.push("dxcompiler.dll"); }
+    v.extend_from_slice(ENGINE_REQUIRED);
+    v
+}
+
+fn spec_exe(s: &EngineSpec) -> &'static str {
+    if s.client_member.ends_with(".exe") { ".exe" } else { "" }
+}
+
+/// Linux engines expected the wasm under both names; keep the alias everywhere.
+fn wasm_alias(bin_dir: &std::path::Path) {
+    let src = bin_dir.join("horizon-wasm-std.wasm");
+    let dst = bin_dir.join("wasm-std.wasm");
+    if src.is_file() && !dst.is_file() {
+        let _ = std::fs::copy(&src, &dst);
+    }
+}
+
+/// Fast path check: engine files present, official layout complete and the
+/// client matches a known hash.
 pub fn engine_ok(core: &SharedCore) -> bool {
     let c = core.lock().unwrap();
     if !c.paths.client_bin.is_file() || !c.paths.prepare_bin.is_file() { return false; }
+    // v5.1.2: also require the official engine layout (prepare reads mods/ and
+    // exporters/ beside itself); older bare installs self-repair on next run.
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    for r in required_engine_files(exe) {
+        if !c.paths.bin_dir.join(r).is_file() { return false; }
+    }
     let sha = crate::util::sha256_of_file(&c.paths.client_bin);
     accepted_patched_hashes().iter().any(|h| *h == sha)
 }
@@ -144,9 +174,9 @@ fn ensure_engine_impl(core: &SharedCore, net: &Net, force: bool) -> bool {
     say(core, "Unpacking and patching the engine (20 players, offline sessions, ely.by skins)...");
     set_progress(core, Some((0.9_f32, "engine patch".into())));
     let res = if cfg!(windows) {
-        extract_zip(core, &arch_path, &bin_dir, &s)
+        extract_zip(&arch_path, &bin_dir, &s)
     } else {
-        extract_targz(core, &arch_path, &bin_dir, &s)
+        extract_targz(&arch_path, &bin_dir, &s)
     };
     let _ = std::fs::remove_file(&arch_path);
     match res {
@@ -163,18 +193,27 @@ fn ensure_engine_impl(core: &SharedCore, net: &Net, force: bool) -> bool {
     }
 }
 
-fn extract_targz(core: &SharedCore, arch: &std::path::Path, bin_dir: &std::path::Path,
+/// The launcher's engine layout renames the prepare binary; everything else
+/// keeps its official archive name.
+fn rel_dest(rel: &str) -> String {
+    match rel {
+        "horizon-prepare" => "prepare".into(),
+        "horizon-prepare.exe" => "prepare.exe".into(),
+        r => r.into(),
+    }
+}
+
+fn extract_targz(arch: &std::path::Path, bin_dir: &std::path::Path,
                  s: &EngineSpec) -> Result<(), String> {
     let f = std::fs::File::open(arch).map_err(|e| format!("open archive: {}", e))?;
     let dec = flate2::read::GzDecoder::new(f);
     let mut tar = tar::Archive::new(dec);
     let mut client_patched: Option<Vec<u8>> = None;
-    let mut wrote_extra: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let entries = tar.entries().map_err(|e| format!("archive read: {}", e))?;
     for ent in entries {
         let mut ent = ent.map_err(|e| format!("archive entry: {}", e))?;
-        let name = match ent.path() { Ok(p) => p.to_string_lossy().into_owned(), Err(_) => continue };
-        if !ent.header().entry_type().is_file() { continue; }
+        let raw = match ent.path() { Ok(p) => p.to_string_lossy().into_owned(), Err(_) => continue };
+        let name = raw.trim_start_matches("./");
         if name == s.client_member {
             let mut buf = Vec::with_capacity(180_000_000);
             ent.read_to_end(&mut buf).map_err(|e| format!("read client: {}", e))?;
@@ -185,40 +224,46 @@ fn extract_targz(core: &SharedCore, arch: &std::path::Path, bin_dir: &std::path:
             let rep = crate::engine_patch::apply_all(&mut buf, true, PATCH_PORT);
             verify_patched(&buf, true, &rep)?;
             client_patched = Some(buf);
-        } else if s.extra_members.iter().any(|(m, _)| *m == name) {
-            let mut buf = Vec::new();
-            ent.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", name, e))?;
-            for (_, dest) in s.extra_members.iter().filter(|(m, _)| *m == name) {
-                let out = bin_dir.join(dest);
-                crate::util::write_file(&out, &buf);
-                if *dest == "prepare" || *dest == "prepare.exe" { crate::util::make_executable(&out); }
-                wrote_extra.insert(*dest);
-            }
+            continue;
+        }
+        // v5.1.2: unpack the whole official engine layout (mods/, exporters/,
+        // crates/, tools/, wasm, licenses...) — horizon-prepare needs it.
+        let rel = rel_dest(match name.strip_prefix(s.prefix) { Some(r) if !r.is_empty() => r, _ => continue });
+        if !ent.header().entry_type().is_file() {
+            if ent.header().entry_type().is_dir() { crate::util::mkdir_p(&bin_dir.join(&rel)); }
+            continue;
+        }
+        let mut buf = Vec::new();
+        ent.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", rel, e))?;
+        let out = bin_dir.join(&rel);
+        crate::util::write_file(&out, &buf);
+        if rel == "prepare" || rel == "horizon-server" || rel == "horizon-ctl" {
+            crate::util::make_executable(&out);
         }
     }
     let buf = match client_patched { Some(b) => b, None => return Err("client not found in archive".into()) };
     let client_out = bin_dir.join("client");
     crate::util::write_file(&client_out, &buf);
     crate::util::make_executable(&client_out);
-    for (m, dest) in s.extra_members {
-        if !wrote_extra.contains(dest) {
-            return Err(format!("archive member missing: {}", m));
+    wasm_alias(bin_dir);
+    for r in required_engine_files(spec_exe(s)) {
+        if !bin_dir.join(r).is_file() {
+            return Err(format!("engine file missing after extraction: {}", r));
         }
     }
-    let _ = core;
     Ok(())
 }
 
-fn extract_zip(core: &SharedCore, arch: &std::path::Path, bin_dir: &std::path::Path,
+fn extract_zip(arch: &std::path::Path, bin_dir: &std::path::Path,
                s: &EngineSpec) -> Result<(), String> {
     let f = std::fs::File::open(arch).map_err(|e| format!("open archive: {}", e))?;
     let mut z = zip::ZipArchive::new(f).map_err(|e| format!("zip: {}", e))?;
     let mut client_patched: Option<Vec<u8>> = None;
-    let mut wrote_extra: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut client_idx: Option<usize> = None;
     for i in 0..z.len() {
-        let name = match z.by_index(i) { Ok(e) => e.name().to_string(), Err(_) => continue };
-        if name == s.client_member { client_idx = Some(i); break; }
+        if let Ok(e) = z.by_index(i) {
+            if e.name() == s.client_member { client_idx = Some(i); break; }
+        }
     }
     if let Some(i) = client_idx {
         let mut e = z.by_index(i).map_err(|e| format!("zip entry: {}", e))?;
@@ -233,32 +278,67 @@ fn extract_zip(core: &SharedCore, arch: &std::path::Path, bin_dir: &std::path::P
         verify_patched(&buf, false, &rep)?;
         client_patched = Some(buf);
     }
-    let uniq: std::collections::HashSet<&'static str> =
-        s.extra_members.iter().map(|(m, _)| *m).collect();
-    for member in uniq {
-        let idx = (0..z.len()).find(|&i| z.by_index(i).map(|e| e.name() == member).unwrap_or(false));
-        let Some(i) = idx else { return Err(format!("archive member missing: {}", member)) };
-        let mut e = z.by_index(i).map_err(|e| format!("zip entry: {}", e))?;
+    // v5.1.2: unpack the whole official engine layout (mods/, exporters/,
+    // crates/, tools/, wasm, licenses...) — horizon-prepare needs it.
+    for i in 0..z.len() {
+        let Ok(mut e) = z.by_index(i) else { continue };
+        if e.name() == s.client_member { continue; }
+        let Some(safe) = e.enclosed_name() else { continue }; // zip-slip guard
+        let name = safe.to_string_lossy().into_owned();
+        let rel = rel_dest(match name.strip_prefix(s.prefix) { Some(r) if !r.is_empty() => r, _ => continue });
+        if e.is_dir() { crate::util::mkdir_p(&bin_dir.join(&rel)); continue; }
         let mut buf = Vec::new();
-        e.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", member, e))?;
-        drop(e);
-        for (_, dest) in s.extra_members.iter().filter(|(m, _)| *m == member) {
-            let out = bin_dir.join(dest);
-            crate::util::write_file(&out, &buf);
-            if *dest == "prepare" || *dest == "prepare.exe" { crate::util::make_executable(&out); }
-            wrote_extra.insert(*dest);
-        }
+        e.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", rel, e))?;
+        crate::util::write_file(&bin_dir.join(&rel), &buf);
     }
     let buf = match client_patched { Some(b) => b, None => return Err("client not found in archive".into()) };
     let client_out = bin_dir.join("client.exe");
     crate::util::write_file(&client_out, &buf);
-    for (m, dest) in s.extra_members {
-        if !wrote_extra.contains(dest) {
-            return Err(format!("archive member missing: {}", m));
+    wasm_alias(bin_dir);
+    for r in required_engine_files(spec_exe(s)) {
+        if !bin_dir.join(r).is_file() {
+            return Err(format!("engine file missing after extraction: {}", r));
         }
     }
-    let _ = core;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Integration check for the Windows code path: point L21_TEST_WINZIP at
+    /// a downloaded horizon-windows-x64.zip (sha-verified) and make sure the
+    /// extraction produces the full official layout horizon-prepare needs.
+    #[test]
+    fn zip_extraction_covers_prepare_layout() {
+        let p = std::env::var("L21_TEST_WINZIP").unwrap_or_default();
+        if p.is_empty() { eprintln!("skip: L21_TEST_WINZIP not set"); return; }
+        let s = EngineSpec {
+            archive_url: "horizon-windows-x64.zip",
+            archive_sha: WIN_ARCHIVE_SHA,
+            prefix: "horizon-windows-x64/",
+            client_member: "horizon-windows-x64/horizon-client.exe",
+            vanilla_client_sha: WIN_VANILLA_CLIENT_SHA,
+            patched: PATCHED_WIN,
+        };
+        let dir = std::env::temp_dir().join(format!("l21-zip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = extract_zip(std::path::Path::new(&p), &dir, &s);
+        if let Err(e) = &res { panic!("extract_zip failed: {e}"); }
+        for r in ["client.exe", "prepare.exe", "dxcompiler.dll", "research-lock.json",
+                  "horizon-wasm-std.wasm", "wasm-std.wasm",
+                  "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java",
+                  "exporters/manifest.json",
+                  "exporters/client/dev/horizonlab/parity/PrepareWorker.class",
+                  "crates/horizon-prepare/src/exporters.rs"] {
+            assert!(dir.join(r).is_file(), "missing after extraction: {r}");
+        }
+        let n = std::fs::read_dir(dir.join("mods")).unwrap().count();
+        assert!(n > 0, "mods/ empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Post-patch verification: the patched binary must contain the 20-player
