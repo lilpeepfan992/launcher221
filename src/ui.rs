@@ -984,7 +984,7 @@ impl App {
                     }
                     let entries = pk.entries.clone();
                     for (name, is_dir) in entries {
-                        let label = if is_dir { RichText::new(format!("{/}", name)).strong() }
+                        let label = if is_dir { RichText::new(format!("{}/", name)).strong() }
                                     else { RichText::new(name.clone()) };
                         if ui.add_sized([ui.available_width(), 22.0_f32],
                             egui::Label::new(label).sense(egui::Sense::click())).clicked() {
