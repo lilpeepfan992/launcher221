@@ -25,11 +25,14 @@ const LINUX_ARCHIVE_SHA: &str = "55b17afb54469b2075951b6085d99e8410319af52eb7426
 const WIN_ARCHIVE_SHA: &str = "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5";
 const LINUX_VANILLA_CLIENT_SHA: &str = "579585dd22fc9a23491fed12f1960220855311635b472561001522ee9d4941ab";
 const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0eabac324ad2d744e9cad83";
-/// accepted patched client hashes (v5.1: 20 players + offline sessions +
-/// ely.by skin service + local texture proxy D3/D4)
-const PATCHED_LINUX: &[&str] = &["e62c2a55538982fcc3be3e09f5b70ac7e3fd7c95dd15c26084955347a2f0c104"];
+/// accepted patched client hashes (v5.1.3: 20 players + player-limit default
+/// (U4) + offline sessions + ely.by skin service + local texture proxy D3/D4).
+/// NOTE: a client repointed to a non-default skinsrv port (launch-time port
+/// fix) has a different hash — engine_ok also accepts it via the structural
+/// check below.
+const PATCHED_LINUX: &[&str] = &["ff078f5c885da7132fbe27b4281ff580d35e6a26dc1554dc6be79e3cd0f0c3ed"];
 const PATCHED_WIN: &[&str] = &[
-    "d3fb86388c6da707155ea12ba6d0e8ae45b224b8c70caddec767d49fa609f179",   // v5.1 chain
+    "cdfbb0363d8a6446c76597ffb4b811e82d0ccdf22d0d58c4fb97bfefbff448a7",   // v5.1.3 chain (U4)
 ];
 const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the real one via env
 
@@ -108,7 +111,9 @@ fn wasm_alias(bin_dir: &std::path::Path) {
 }
 
 /// Fast path check: engine files present, official layout complete and the
-/// client matches a known hash.
+/// client matches a known hash (or is a launch-time port-repointed variant
+/// of the known patch chain — its hash differs, but the patch markers are
+/// still in place).
 pub fn engine_ok(core: &SharedCore) -> bool {
     let c = core.lock().unwrap();
     if !c.paths.client_bin.is_file() || !c.paths.prepare_bin.is_file() { return false; }
@@ -119,7 +124,25 @@ pub fn engine_ok(core: &SharedCore) -> bool {
         if !c.paths.bin_dir.join(r).is_file() { return false; }
     }
     let sha = crate::util::sha256_of_file(&c.paths.client_bin);
-    accepted_patched_hashes().iter().any(|h| *h == sha)
+    if accepted_patched_hashes().iter().any(|h| *h == sha) { return true; }
+    // structural acceptance: the binary was repointed to the live skinsrv
+    // port at launch, so its hash is not in the pinned list — verify the
+    // patch markers directly instead of re-downloading every run.
+    structurally_patched(&c.paths.client_bin)
+}
+
+/// Marker-based check that a client binary carries the launcher21 patch
+/// chain (20-player admit gate, U4 default, local skin service URLs).
+fn structurally_patched(client: &std::path::Path) -> bool {
+    let Ok(d) = std::fs::read(client) else { return false };
+    let mov20 = b"\x48\xc7\xc2\x14\x00\x00\x00";
+    let u4 = b"\xc7\x81\xd0\x02\x00\x00\x14\x00\x00\x00"; // mov dword [rcx+0x2d0],20
+    let expect_mov20 = if cfg!(windows) { 2 } else { 1 };
+    // current_embedded_port matches only "127.0.0.1:<5 digits>/minecraft/client",
+    // which does not exist in a vanilla binary — a strong patch marker.
+    crate::engine_patch::find_all(&d, mov20).len() >= expect_mov20
+        && crate::engine_patch::find_all(&d, u4).len() >= 1
+        && crate::engine_patch::current_embedded_port(&d).is_some()
 }
 
 /// Make sure the engine is ready: patched client + prepare. Downloads and
@@ -340,21 +363,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
 /// Post-patch verification: the patched binary must contain the 20-player
 /// limit and the local skin service URLs; failed steps are fatal except the
 /// optional ones (a missing pattern means the engine changed — vanilla still runs).
 fn verify_patched(buf: &[u8], is_elf: bool, rep: &crate::engine_patch::PatchReport) -> Result<(), String> {
     let mov20 = b"\x48\xc7\xc2\x14\x00\x00\x00";
+    let u4 = b"\xc7\x81\xd0\x02\x00\x00\x14\x00\x00\x00";
     let expect_mov20 = if is_elf { 1 } else { 2 };
     let disc = format!("http://127.0.0.1:{}/minecraft/client", crate::engine_patch::patch_port());
     let prof = format!("http://127.0.0.1:{}/minecraft/profile", crate::engine_patch::patch_port());
     let n20 = find_all(buf, mov20).len();
+    let nu4 = find_all(buf, u4).len();
     let nd = find_all(buf, disc.as_bytes()).len();
     let np = find_all(buf, prof.as_bytes()).len();
-    if n20 < expect_mov20 || nd < 2 || np < 1 {
-        return Err(format!("patch verification failed (mov20 {}/{}, disc {}, prof {})",
-                           n20, expect_mov20, nd, np));
+    if n20 < expect_mov20 || nu4 < 1 || nd < 2 || np < 1 {
+        return Err(format!("patch verification failed (mov20 {}/{}, u4 {}, disc {}, prof {})",
+                           n20, expect_mov20, nu4, nd, np));
     }
     if !rep.all_ok() {
         // non-fatal: engine updated upstream, patched subset still applied
