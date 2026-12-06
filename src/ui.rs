@@ -94,6 +94,7 @@ enum Action {
     Logout,
     ApplySkin(SkinSource),
     ClearSkin,
+    SkinCheck,
     Reinstall,
     Probe,
 }
@@ -500,6 +501,7 @@ impl App {
                     c.refresh_skin();
                 }
             }
+            Action::SkinCheck => run_job(self.core.clone(), self.net.clone(), self.echo, Job::SkinCheck),
             Action::Reinstall => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Reinstall),
             Action::Probe => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Probe),
         }
@@ -697,7 +699,11 @@ impl App {
             if ui.small_button("ely.by skins").clicked() {
                 actions.push(Action::OpenUrl(crate::ely::SKIN_PAGE_URL.to_string()));
             }
+            if ui.small_button("Check skins").clicked() {
+                actions.push(Action::SkinCheck);
+            }
         });
+        ui.label(RichText::new("Check skins: verifies the skin service, your profile, the engine patch and ely.by — results appear in the log below.").small().color(COL_TEXT_DIM));
         // log
         ui.add_space(6.0_f32);
         ui.separator();
