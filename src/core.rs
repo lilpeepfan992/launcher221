@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.0";
+pub const LAUNCHER_VERSION: &str = "5.1.4";
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
@@ -274,6 +274,7 @@ pub fn run_job(core: SharedCore, net: crate::net::Net, echo: bool, job: Job) {
             Job::Reinstall => job_reinstall(&core, &net),
             Job::Login { login, password, by_password } => job_login(&core, &net, login, password, by_password),
             Job::RefreshSkin => job_refresh_skin(&core, &net),
+            Job::SkinCheck => job_skin_check(&core, &net),
             Job::ApplySkin { mode, value } => job_apply_skin(&core, &net, mode, &value),
         }
     });
@@ -290,6 +291,7 @@ pub enum Job {
     Reinstall,
     Login { login: String, password: String, by_password: bool },
     RefreshSkin,
+    SkinCheck,
     ApplySkin { mode: u8, value: String }, // 0=url, 1=file path, 2=ely.by nickname
 }
 
@@ -395,6 +397,85 @@ pub fn job_login(core: &SharedCore, net: &crate::net::Net, login: String, passwo
 fn job_refresh_skin(core: &SharedCore, _net: &crate::net::Net) {
     let mut c = core.lock().unwrap();
     c.refresh_skin();
+}
+
+/// v5.1.4: one-click diagnostics for the whole skin pipeline — visible reasons
+/// instead of "default skins and no idea why". Covers the local skin service,
+/// the own profile, the engine patch state and ely.by reachability.
+fn job_skin_check(core: &SharedCore, _net: &crate::net::Net) {
+    if !busy_try_start(core, "Skin check") { return; }
+    let _ = busy_end_result(core, || {
+        say(core, "Skin check: running diagnostics...");
+        let port = { core.lock().unwrap().skinsrv_port };
+        if port == 0 {
+            say(core, "FAIL: the local skin service is not running — restart the launcher.");
+            return false;
+        }
+        let net = crate::net::Net::skin();
+        let base = format!("http://127.0.0.1:{}", port);
+        // 1) service reachable + discovery shape
+        let mut ok_all = true;
+        match net.http_get(&format!("{}/minecraft/client", base)) {
+            Ok(b) => {
+                let ok = serde_json::from_slice::<serde_json::Value>(&b).ok()
+                    .map(|j| j.pointer("/discovery/session/endpoints/getByName/uri").is_some())
+                    .unwrap_or(false);
+                if ok { say(core, "OK: skin service is up, discovery exposes getByName"); }
+                else { say(core, "FAIL: skin service answered, but the discovery document is wrong"); ok_all = false; }
+            }
+            Err(e) => { say(core, &format!("FAIL: skin service unreachable on port {}: {}", port, e)); return false; }
+        }
+        // 2) own profile carries a skin?
+        match net.http_get(&format!("{}/minecraft/profile", base)) {
+            Ok(b) => {
+                if crate::skinsrv::profile_has_skin(&b) {
+                    say(core, "OK: your own profile resolves to a skin (ely.by or custom)");
+                } else {
+                    say(core, "WARN: your own profile has NO skin — the game will show the default Steve/Alex. Apply a skin on ely.by or in the launcher (Play page), then re-check.");
+                    ok_all = false;
+                }
+            }
+            Err(e) => { say(core, &format!("FAIL: /minecraft/profile: {}", e)); ok_all = false; }
+        }
+        // 3) engine client patch state + port
+        let client_bin = { core.lock().unwrap().paths.client_bin.clone() };
+        match std::fs::read(&client_bin) {
+            Ok(d) => {
+                let patched = crate::github::client_patched_bytes(&d);
+                let emb = crate::engine_patch::current_embedded_port(&d);
+                if patched {
+                    say(core, &format!("OK: engine client is patched (embedded skin port {}, live {})",
+                        emb.map(|p| p.to_string()).unwrap_or_else(|| "?".into()), port));
+                    if emb != Some(port) {
+                        say(core, "NOTE: the embedded port differs from the live one — it is rewritten automatically at launch.");
+                    }
+                } else {
+                    say(core, "FAIL: the engine client is NOT patched — skins and the 100-player limit are inactive. The launcher repairs it on the next launch (or use Re-download).");
+                    ok_all = false;
+                }
+            }
+            Err(e) => { say(core, &format!("FAIL: cannot read the engine client: {}", e)); ok_all = false; }
+        }
+        // 4) ely.by reachable?
+        match net.http_get("https://skinsystem.ely.by/skins/Steve") {
+            Ok(b) if b.starts_with(&[0x89, b'P', b'N', b'G']) => {
+                say(core, "OK: skinsystem.ely.by is reachable (skin fallback active)");
+            }
+            _ => {
+                say(core, "WARN: skinsystem.ely.by is unreachable — skins will only work from cache until it is back");
+                ok_all = false;
+            }
+        }
+        say(core, if ok_all { "Skin check: everything is set. If skins still look default in game, restart the game so it re-fetches the profile." }
+                        else { "Skin check: problems found — see the lines above." });
+        ok_all
+    });
+}
+
+fn busy_end_result(core: &SharedCore, f: impl FnOnce() -> bool) -> bool {
+    let ok = f();
+    busy_end(core, !ok);
+    ok
 }
 
 /// Apply a skin without leaving the launcher: url / file / ely.by nickname.
