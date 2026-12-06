@@ -69,6 +69,9 @@ pub fn profile_by_name(net: &Net, name: &str) -> Result<ElyAccount, String> {
 }
 
 /// Load skin info for an account by UUID via the sessionserver.
+/// v5.1.4: when the sessionserver refuses (rate limits, network problems,
+/// datacenter 403s) the public skinsystem png endpoint is used as a fallback
+/// so the profile still carries a skin url.
 pub fn fetch_skin(net: &Net, acc: &mut ElyAccount) {
     if acc.uuid.is_empty() { return; }
     let url = format!("{}/sessionserver/session/minecraft/profile/{}?unsigned=false",
@@ -76,6 +79,14 @@ pub fn fetch_skin(net: &Net, acc: &mut ElyAccount) {
     if let Ok(body) = net.http_get(&url) {
         if let Ok(j) = serde_json::from_slice::<Value>(&body) {
             extract_skin(acc, &j);
+        }
+    }
+    if acc.skin_url.is_empty() && !acc.name.is_empty() {
+        let u = format!("https://skinsystem.ely.by/skins/{}", urlenc(&acc.name));
+        if let Ok(b) = net.http_get(&u) {
+            if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+                acc.skin_url = u;
+            }
         }
     }
 }

@@ -189,6 +189,21 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     };
     mkdir_p(&logs_dir);
     ensure_brand_pack(core);
+    // v5.1.4: surface the patch state — a stale/unpatched client used to show
+    // up as "only 2 players can join" and default skins with no explanation.
+    match std::fs::read(&client_bin) {
+        Ok(d) => {
+            let patched = crate::github::client_patched_bytes(&d);
+            let emb = crate::engine_patch::current_embedded_port(&d);
+            if patched {
+                say(core, &format!("Engine patch chain: OK (100-player limit, offline sessions, skins on 127.0.0.1:{})",
+                    emb.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
+            } else {
+                say(core, "Warning: the engine client is NOT launcher21-patched (skins + 100-player limit inactive). It will be re-patched on the next launch.");
+            }
+        }
+        Err(_) => {}
+    }
     let (w, h, fullscreen, server) = {
         let c = core.lock().unwrap();
         (c.cfg.width, c.cfg.height, c.cfg.fullscreen, c.cfg.server.trim().to_string())
@@ -267,6 +282,9 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
                     }
                 }
             }
+            let clean = code == 0 || killed;
+            drop(c);
+            if clean { mark_clean_shutdown(core); }
             return code == 0 || killed;
         }
     }
@@ -274,4 +292,22 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
 
 fn prepared_dir(core: &SharedCore) -> PathBuf {
     core.lock().unwrap().paths.prepared.clone()
+}
+
+/// Best-effort clean-exit marker (v5.1.4). The engine keeps `startedCleanly`
+/// in its internal options file; when it is false the next start logs
+/// "Detected unexpected shutdown during last game startup: resetting fullscreen
+/// mode". After a normal exit (or a user Stop) flip the flag back so the next
+/// launch starts quietly. Missing file / unknown format = no-op.
+fn mark_clean_shutdown(core: &SharedCore) {
+    let game_dir = { core.lock().unwrap().paths.game_dir.clone() };
+    let p = game_dir.join(".horizon-options");
+    let Ok(text) = std::fs::read_to_string(&p) else { return };
+    if !text.contains("startedCleanly") { return; }
+    let out = text
+        .replace("\"startedCleanly\":false", "\"startedCleanly\":true")
+        .replace("\"startedCleanly\": false", "\"startedCleanly\": true")
+        .replace("startedCleanly=false", "startedCleanly=true")
+        .replace("startedCleanly false", "startedCleanly true");
+    if out != text { let _ = std::fs::write(&p, out); }
 }
