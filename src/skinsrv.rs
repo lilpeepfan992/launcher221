@@ -76,6 +76,18 @@ fn route(core: &SharedCore, path: &str) -> (&'static str, &'static str, Vec<u8>)
     if path.starts_with("/minecraft/profile") {
         return own_profile(core);
     }
+    // v5.1.4: local stubs for the MSA endpoints (chat signing / telemetry).
+    // The engine used to call api.minecraftservices.com with an ely.by token
+    // and logged "Failed to retrieve profile key pair: InvalidSession". The
+    // discovery document now points those endpoints here, so the engine gets
+    // a clean local answer (404/empty) and skips chat signing — no Microsoft
+    // servers contacted at all.
+    if path == "/publickeys" || path == "/player/certificates" {
+        return ("404 Not Found", "application/json", b"{}".to_vec());
+    }
+    if path == "/player/attributes" || path == "/presence" || path == "/player/report" {
+        return ("200 OK", "application/json", b"{}".to_vec());
+    }
     if let Some(uuid) = path.strip_prefix("/profile/") {
         return profile_by_id(core, uuid.trim_matches('/').to_string());
     }
@@ -120,6 +132,8 @@ fn snapshot_me(core: &SharedCore) -> Me {
 /// Mojang-style discovery document; session endpoints point at ely.by.
 /// The engine also resolves players by NAME (getByName) — required for
 /// other players' skins to resolve at all.
+/// v5.1.4: getPublicKeys/getCertificates/getAttributes/updateAttributes/
+/// updatePresence/sendReport point at the local service (see route() stubs).
 fn discovery_json(me: &Me) -> Vec<u8> {
     let base = format!("http://127.0.0.1:{}", me.port);
     let ely = "https://authserver.ely.by/api/authlib-injector";
@@ -128,7 +142,7 @@ fn discovery_json(me: &Me) -> Vec<u8> {
         "product": "minecraft",
         "discovery": {
             "authentication": { "endpoints": {
-                "getPublicKeys": { "uri": "https://api.minecraftservices.com/publickeys" }
+                "getPublicKeys": { "uri": format!("{}/publickeys", base) }
             }},
             "session": { "endpoints": {
                 "getProfileById": { "uri": format!("{}/profile/{{profileId}}", base) },
@@ -137,11 +151,11 @@ fn discovery_json(me: &Me) -> Vec<u8> {
                 "join": { "uri": format!("{}/authserver/join", ely) }
             }},
             "player": { "endpoints": {
-                "updatePresence": { "uri": "https://api.minecraftservices.com/presence" },
-                "sendReport": { "uri": "https://api.minecraftservices.com/player/report" },
-                "getAttributes": { "uri": "https://api.minecraftservices.com/player/attributes" },
-                "getCertificates": { "uri": "https://api.minecraftservices.com/player/certificates" },
-                "updateAttributes": { "uri": "https://api.minecraftservices.com/player/attributes" }
+                "updatePresence": { "uri": format!("{}/presence", base) },
+                "sendReport": { "uri": format!("{}/player/report", base) },
+                "getAttributes": { "uri": format!("{}/player/attributes", base) },
+                "getCertificates": { "uri": format!("{}/player/certificates", base) },
+                "updateAttributes": { "uri": format!("{}/player/attributes", base) }
             }}
         }
     });
@@ -213,6 +227,46 @@ fn cache_skin_bytes(core: &SharedCore, net: &crate::net::Net, url: &str) -> Opti
     Some(key)
 }
 
+// -------------------------------------------------------------- profile cache
+// v5.1.4: profile answers are cached on disk and served stale when ely.by is
+// slow or unreachable. Together with the 4s/8s Net::skin() agent this makes
+// sure the engine NEVER waits on a blocked network thread (the old 120s read
+// timeout froze the game — stuck-in-chunk, then crash).
+
+fn cache_name_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    crate::util::sha256_bytes(lower.as_bytes())[..24].to_string()
+}
+
+/// Store a rewritten profile body by uuid, plus the name->uuid mapping.
+fn cache_profile(core: &SharedCore, uuid: &str, name: &str, body: &[u8]) {
+    let u = uuid.replace('-', "").to_lowercase();
+    if u.len() == 32 {
+        let p = textures_cache_dir(core).join(format!("prof-{}.json", u));
+        crate::util::write_file(&p, body);
+    }
+    if !name.is_empty() {
+        let p = textures_cache_dir(core).join(format!("name-{}.json", cache_name_key(name)));
+        crate::util::write_file(&p,
+            format!("{{\"id\":\"{}\",\"name\":\"{}\"}}", u, name).as_bytes());
+    }
+}
+
+fn cached_profile_body(core: &SharedCore, uuid: &str) -> Option<Vec<u8>> {
+    let u = uuid.replace('-', "").to_lowercase();
+    if u.len() != 32 { return None; }
+    crate::util::read_file(&textures_cache_dir(core).join(format!("prof-{}.json", u)))
+        .filter(|b| !b.is_empty())
+}
+
+fn cached_name_id(core: &SharedCore, name: &str) -> Option<String> {
+    let p = textures_cache_dir(core).join(format!("name-{}.json", cache_name_key(name)));
+    let b = crate::util::read_file(&p)?;
+    let j: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    let id = j.get("id").and_then(|v| v.as_str())?.to_string();
+    if id.len() == 32 { Some(id) } else { None }
+}
+
 /// GET /texture/<key>.png (also /t/<key> with 'z' padding from the patch):
 /// serve own skin or the cached/proxied png.
 fn serve_texture(core: &SharedCore, path: &str) -> (&'static str, &'static str, Vec<u8>) {
@@ -240,7 +294,7 @@ fn serve_texture(core: &SharedCore, path: &str) -> (&'static str, &'static str, 
     }
     // mojang texture proxy: 64 hex chars = textures.minecraft.net id
     if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let net = crate::net::Net::new();
+        let net = crate::net::Net::skin();
         if let Ok(data) = net.http_get(&format!("https://textures.minecraft.net/texture/{}", key)) {
             if data.starts_with(&[0x89, b'P', b'N', b'G']) {
                 if let Some(p) = cache_path(core, &key) { crate::util::write_file(&p, &data); }
@@ -279,8 +333,31 @@ fn rewrite_skin_urls(core: &SharedCore, net: &crate::net::Net, tex: &mut Value) 
     // ely.by and any other host: download once, serve the cached copy
     match cache_skin_bytes(core, net, &orig) {
         Some(key) => { skin.insert("url".into(), serde_json::json!(format!("{}/texture/{}.png", base, key))); }
-        None => { skin.insert("url".into(), serde_json::json!(format!("{}/texture/own.png", base))); }
+        None => {
+            // v5.1.4: skinsystem.ely.by direct png fallback before giving up
+            if let Some(host) = ely_name_from_skin_host(&orig) {
+                let alt = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&host));
+                if let Some(key) = cache_skin_bytes(core, net, &alt) {
+                    skin.insert("url".into(), serde_json::json!(format!("{}/texture/{}.png", base, key)));
+                    return;
+                }
+            }
+            skin.insert("url".into(), serde_json::json!(format!("{}/texture/own.png", base)));
+        }
     }
+}
+
+/// Derive a nickname from a skinsystem-style url (…/skins/<name>.png) to
+/// retry through the skinsystem host when the original skin host failed.
+fn ely_name_from_skin_host(url: &str) -> Option<String> {
+    let lower = url.to_lowercase();
+    let pos = lower.find("/skins/")?;
+    let rest = &url[pos + 7..];
+    let end = rest.find('?').unwrap_or(rest.len());
+    let name = &rest[..end];
+    let name = name.strip_suffix(".png").unwrap_or(name);
+    if name.is_empty() || name.len() > 32 { return None; }
+    Some(name.to_string())
 }
 
 fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
@@ -292,6 +369,16 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
         let mut dummy = serde_json::json!({ "textures": { "SKIN": { "url": me.skin_url } } });
         rewrite_skin_urls(core, net, &mut dummy);
         dummy.pointer("/textures/SKIN").cloned().unwrap_or(serde_json::Value::Null)
+    } else if !me.name.is_empty() {
+        // v5.1.4: offline sessions (and ely.by logins where the sessionserver
+        // returned no textures) still get their skin — fetch the public
+        // skinsystem png by nickname and serve it through the local proxy.
+        let net2 = crate::net::Net::skin();
+        let url = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&me.name));
+        match cache_skin_bytes(core, &net2, &url) {
+            Some(key) => serde_json::json!({ "url": format!("{}/texture/{}.png", base, key) }),
+            None => serde_json::Value::Null,
+        }
     } else {
         serde_json::Value::Null
     };
@@ -320,13 +407,22 @@ fn profile_json(name: &str, uuid: &str, textures_b64: &str) -> Vec<u8> {
     serde_json::to_vec(&j).unwrap_or_default()
 }
 
+/// Diagnostics helper (v5.1.4): does a profile response carry a SKIN texture?
+pub fn profile_has_skin(profile_body: &[u8]) -> bool {
+    let Ok(j) = serde_json::from_slice::<serde_json::Value>(profile_body) else { return false };
+    let Some(val) = j.pointer("/properties/0/value").and_then(|v| v.as_str()) else { return false };
+    let dec = b64decode(val);
+    let Ok(tex) = serde_json::from_slice::<serde_json::Value>(&dec) else { return false };
+    tex.pointer("/textures/SKIN").is_some()
+}
+
 /// Own profile (GET /minecraft/profile): full Mojang profile shape with textures.
 fn own_profile(core: &SharedCore) -> (&'static str, &'static str, Vec<u8>) {
     let me = snapshot_me(core);
     if !me.has_session {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     }
-    let net = crate::net::Net::new();
+    let net = crate::net::Net::skin();
     let t = textures_value(&me, core, &net);
     let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
     ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64))
@@ -338,7 +434,7 @@ fn profile_by_id(core: &SharedCore, uuid: String) -> (&'static str, &'static str
     let uuid = uuid.trim_matches('/').replace('-', "").to_lowercase();
     let me = snapshot_me(core);
     if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
-        let net = crate::net::Net::new();
+        let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
         let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
         return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
@@ -350,18 +446,33 @@ fn profile_by_id(core: &SharedCore, uuid: String) -> (&'static str, &'static str
 /// Player profile by NAME (engine discovery endpoint getByName).
 fn profile_by_name_route(core: &SharedCore, name: String) -> (&'static str, &'static str, Vec<u8>) {
     let name = name.trim_matches('/').to_string();
-    let net = crate::net::Net::new();
-    let uuid = match ely_profile_id(&net, &name) {
-        Some(u) => u,
-        None => return ("404 Not Found", "application/json", b"{}".to_vec()),
-    };
     let me = snapshot_me(core);
-    if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
+    // fast path: the engine asked for the current player by name
+    if me.has_session && name.eq_ignore_ascii_case(&me.name) {
+        let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
         let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
         return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
     }
-    fetch_ely_profile(core, &uuid)
+    let uuid = match cached_name_id(core, &name) {
+        Some(u) => Some(u),
+        None => {
+            let net = crate::net::Net::skin();
+            ely_profile_id(&net, &name)
+        }
+    };
+    if let Some(uuid) = uuid {
+        if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
+            let net = crate::net::Net::skin();
+            let t = textures_value(&me, core, &net);
+            let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
+            return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
+        }
+        return fetch_ely_profile(core, &uuid);
+    }
+    // v5.1.4 fallback: the authserver name lookup failed — try the public
+    // skinsystem textures endpoint so friends' skins still resolve.
+    skinsystem_profile(core, &name)
 }
 
 fn ely_profile_id(net: &crate::net::Net, name: &str) -> Option<String> {
@@ -373,38 +484,74 @@ fn ely_profile_id(net: &crate::net::Net, name: &str) -> Option<String> {
     if id.is_empty() { None } else { Some(id) }
 }
 
-/// Fetch a player profile from ely.by and rewrite the SKIN url through the
-/// local texture proxy. The profile is returned unsigned (engine-safe).
-fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static str, Vec<u8>) {
-    let net = crate::net::Net::new();
-    let url = format!("{}/sessionserver/session/minecraft/profile/{}?unsigned=false",
-                      crate::ely::AUTH_ROOT, uuid);
+/// Last-resort profile for a player: skinsystem.ely.by/textures/<name>.
+/// Used when the authserver profile/name lookup fails but the account exists.
+fn skinsystem_profile(core: &SharedCore, name: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let net = crate::net::Net::skin();
+    let url = format!("https://skinsystem.ely.by/textures/{}", crate::util::url_encode(name));
     let Ok(body) = net.http_get(&url) else {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     };
-    let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(j) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     };
-    let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let id = j.get("id").and_then(|v| v.as_str()).unwrap_or(uuid).to_string();
-    if let Some(props) = j.get_mut("properties").and_then(|v| v.as_array_mut()) {
-        for pr in props.iter_mut() {
-            if pr.get("name").and_then(|v| v.as_str()) != Some("textures") { continue; }
-            let Some(val) = pr.get("value").and_then(|v| v.as_str()) else { continue };
-            let decoded = b64decode(val);
-            let Ok(mut tex) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
-            rewrite_skin_urls(core, &net, &mut tex);
-            let new_b64 = b64e(serde_json::to_string(&tex).unwrap_or_default().as_bytes());
-            // replace the property with the unsigned rewritten value
-            *pr = serde_json::json!({ "name": "textures", "value": new_b64 });
-        }
-    }
-    if name.is_empty() {
+    let tex = j.get("textures").cloned().unwrap_or(serde_json::Value::Null);
+    if !tex.is_object() {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     }
-    ("200 OK", "application/json", profile_json(&name, &id,
-        j.get("properties").and_then(|p| p.get(0))
-            .and_then(|p| p.get("value")).and_then(|v| v.as_str()).unwrap_or("")))
+    let mut wrapper = serde_json::json!({ "textures": tex });
+    let net2 = crate::net::Net::skin();
+    rewrite_skin_urls(core, &net2, &mut wrapper);
+    let tex2 = wrapper.pointer("/textures").cloned().unwrap_or(serde_json::Value::Null);
+    if tex2.pointer("/SKIN").is_none() {
+        return ("404 Not Found", "application/json", b"{}".to_vec());
+    }
+    let b64 = b64e(serde_json::to_string(&tex2).unwrap_or_default().as_bytes());
+    let id = j.get("id").and_then(|v| v.as_str())
+        .map(|s| s.replace('-', "").to_lowercase())
+        .filter(|s| s.len() == 32)
+        .unwrap_or_else(|| crate::util::offline_uuid(name).replace('-', "").to_lowercase());
+    ("200 OK", "application/json", profile_json(name, &id, &b64))
+}
+
+/// Fetch a player profile from ely.by and rewrite the SKIN url through the
+/// local texture proxy. The profile is returned unsigned (engine-safe).
+/// v5.1.4: the successful answer is cached on disk; when ely.by is down the
+/// last known-good profile is served stale instead of a 404.
+fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let net = crate::net::Net::skin();
+    let url = format!("{}/sessionserver/session/minecraft/profile/{}?unsigned=false",
+                      crate::ely::AUTH_ROOT, uuid);
+    if let Ok(body) = net.http_get(&url) {
+        if let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&body) {
+            let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = j.get("id").and_then(|v| v.as_str()).unwrap_or(uuid).to_string();
+            if let Some(props) = j.get_mut("properties").and_then(|v| v.as_array_mut()) {
+                for pr in props.iter_mut() {
+                    if pr.get("name").and_then(|v| v.as_str()) != Some("textures") { continue; }
+                    let Some(val) = pr.get("value").and_then(|v| v.as_str()) else { continue };
+                    let decoded = b64decode(val);
+                    let Ok(mut tex) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
+                    rewrite_skin_urls(core, &net, &mut tex);
+                    let new_b64 = b64e(serde_json::to_string(&tex).unwrap_or_default().as_bytes());
+                    // replace the property with the unsigned rewritten value
+                    *pr = serde_json::json!({ "name": "textures", "value": new_b64 });
+                }
+            }
+            if !name.is_empty() {
+                let out = profile_json(&name, &id,
+                    j.get("properties").and_then(|p| p.get(0))
+                        .and_then(|p| p.get("value")).and_then(|v| v.as_str()).unwrap_or(""));
+                cache_profile(core, &id, &name, &out);
+                return ("200 OK", "application/json", out);
+            }
+        }
+    }
+    // network failed / malformed: serve the last known-good profile
+    if let Some(b) = cached_profile_body(core, uuid) {
+        return ("200 OK", "application/json", b);
+    }
+    ("404 Not Found", "application/json", b"{}".to_vec())
 }
 
 // ---------------------------------------------------------------- tests
@@ -517,11 +664,22 @@ mod horizon_catalog_test {
         for it in res.results.iter().take(3) {
             eprintln!("  - {} [{}] dl={} {}", it.title, it.id, it.downloads, it.icon_url);
         }
-        let req2 = crate::core::CatalogPage::new(crate::core::CatalogKind::Shaders, "Shaders");
-        let res2 = crate::catalog::search(&net, &req2).expect("search shaders ok");
-        eprintln!("Shaders: total {}, page results {}", res2.total, res2.results.len());
         assert!(res.total > 100, "mods catalog too small");
-        assert!(res2.total >= 10, "shaders catalog too small");
+        assert!(res.results.iter().all(|i| i.source == "horizon"), "mods must come from horizon");
+    }
+
+    /// v5.1.4: shader packs come from Modrinth ONLY (user request).
+    #[test]
+    fn catalog_search_shaders_modrinth() {
+        let net = crate::net::Net::new();
+        let req = crate::core::CatalogPage::new(crate::core::CatalogKind::Shaders, "Shaders");
+        let res = crate::catalog::search(&net, &req).expect("search shaders ok");
+        eprintln!("Shaders (modrinth): total {}, page results {}", res.total, res.results.len());
+        for it in res.results.iter().take(3) {
+            eprintln!("  - {} [{}] source={}", it.title, it.id, it.source);
+        }
+        assert!(res.total >= 10, "modrinth shaders catalog too small");
+        assert!(res.results.iter().all(|i| i.source == "modrinth"), "shaders must come from modrinth");
     }
 }
 
