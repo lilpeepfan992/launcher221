@@ -79,8 +79,7 @@ pub struct CatalogPage {
 impl CatalogPage {
     pub fn new(kind: CatalogKind, title: &str) -> Self {
         CatalogPage { kind, title: title.into(), query: String::new(),
-            sort: "relevance".into(), categories: vec![], results: vec![], total: 0,
-            offset: 0,
+            sort: "relevance".into(), categories: vec![], results: vec![], total: 0, offset: 0,
             page_num: 1, pages: 1, loading: false, error: String::new(),
             request_id: 0, searched_once: false }
     }
@@ -269,6 +268,7 @@ pub fn run_job(core: SharedCore, net: crate::net::Net, echo: bool, job: Job) {
             Job::Search(kind) => job_search(&core, &net, kind),
             Job::FetchIcon(url) => crate::ui_icons::fetch_icon(&core, &net, &url),
             Job::Install(kind, item) => job_install(&core, &net, kind, item),
+            Job::InstallLocal(path) => job_install_local(&core, &net, path),
             Job::Play { force_prepare, no_run, name, server } =>
                 job_play(&core, &net, force_prepare, no_run, name, server),
             Job::Reinstall => job_reinstall(&core, &net),
@@ -285,6 +285,7 @@ pub enum Job {
     Search(CatalogKind),
     FetchIcon(String),
     Install(CatalogKind, CatalogItem),
+    InstallLocal(std::path::PathBuf), // manual file install (drag&drop / picker)
     Play { force_prepare: bool, no_run: bool, name: String, server: String },
     Reinstall,
     Login { login: String, password: String, by_password: bool },
@@ -382,7 +383,7 @@ pub fn job_login(core: &SharedCore, net: &crate::net::Net, login: String, passwo
         c.login_status.clear(); c.login_busy = false;
         c.status = "Ready".into();
     }
-    let (mode, nm, _uuid) = {
+    let (_mode, nm, _uuid) = {
         let c = core.lock().unwrap();
         let s = c.session.clone().unwrap_or_default();
         (s.mode, s.name, s.uuid)
@@ -499,6 +500,17 @@ fn job_install(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind, item
     if err.is_empty() { return; }
     set_item_state(core, &kind, &key, 3, 0.0, &err);
     say(core, &format!("Install failed: {}", err));
+}
+
+/// Manual content install from a local file (Mods / Maps / Resource packs /
+/// Shaders tabs — drag&drop or the built-in file picker).
+fn job_install_local(core: &SharedCore, net: &crate::net::Net, path: std::path::PathBuf) {
+    say(core, &format!("Installing {}...", path.display()));
+    let prog = |_p: f64, _l: &str| {};
+    match crate::catalog::install_local(core, net, &path, &prog) {
+        Ok(msg) => say(core, &msg),
+        Err(e) => say(core, &format!("Install failed: {}", e)),
+    }
 }
 
 // ---------------------------------------------------------------- play

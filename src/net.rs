@@ -18,6 +18,18 @@ impl Net {
         Net { agent }
     }
 
+    /// Short-timeout agent for catalog API/page calls: a dead or blocked
+    /// source must surface as an error in seconds, not hang the tab in an
+    /// endless spinner. Big file downloads keep using the regular agent.
+    pub fn short() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .user_agent("launcher21/5.1 (Rust; linux+windows)")
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .build();
+        Net { agent }
+    }
+
     pub fn http_get(&self, url: &str) -> Result<Vec<u8>, String> {
         match self.agent.get(url).call() {
             Ok(r) => read_all(r),
