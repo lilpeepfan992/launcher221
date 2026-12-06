@@ -77,13 +77,25 @@ impl Net {
     }
 
     /// Download with extra request headers (e.g. CurseForge x-api-key). Retries x3.
+    /// v5.1.5: dedicated download agent — a stalled CDN connection now errors
+    /// after ~35s instead of 120s (3 retries used to hang an item for 6
+    /// minutes); progress reports MB + speed (throttled, so the UI thread is
+    /// not flooded); errors name the host so a blocked CDN is obvious.
     pub fn http_download_headers(&self, url: &str, dest: &Path, label: &str,
                                  headers: &[(&str, &str)],
                                  progress: &dyn Fn(f64, &str)) -> Result<(), String> {
         if let Some(par) = dest.parent() { crate::util::mkdir_p(par); }
+        let dl_agent = ureq::AgentBuilder::new()
+            .user_agent("launcher21/5.1 (Rust; linux+windows)")
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(35))
+            .timeout_write(Duration::from_secs(35))
+            .build();
+        let host = url.split("//").nth(1).unwrap_or(url)
+            .split('/').next().unwrap_or(url).to_string();
         let mut last_err = String::new();
         for _attempt in 0..3 {
-            let mut req = self.agent.get(url);
+            let mut req = dl_agent.get(url);
             for (k, v) in headers { req = req.set(k, v); }
             req = req.set("User-Agent", "launcher21/5.1");
             match req.call() {
@@ -98,6 +110,9 @@ impl Net {
                     let mut done: u64 = 0;
                     let mut buf = [0u8; 65536];
                     let mut ok = true;
+                    let t0 = std::time::Instant::now();
+                    let mut last_report = t0;
+                    let mut last_p = -1.0_f64;
                     loop {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
@@ -105,9 +120,22 @@ impl Net {
                                 use std::io::Write;
                                 if out.write_all(&buf[..n]).is_err() { ok = false; break; }
                                 done += n as u64;
-                                if total > 0 { progress(done as f64 / total as f64, label); }
+                                let now = std::time::Instant::now();
+                                // report at most ~4x per second or on a 1% step
+                                if now.duration_since(last_report).as_millis() >= 250
+                                    || (total > 0 && (done as f64 / total as f64) - last_p > 0.01)
+                                {
+                                    last_report = now;
+                                    let secs = now.duration_since(t0).as_secs_f64().max(0.05);
+                                    let mb = done as f64 / (1 << 20) as f64;
+                                    let speed = mb / secs;
+                                    let frac = if total > 0 { done as f64 / total as f64 }
+                                               else { (secs * 0.1).min(0.95) };
+                                    progress(frac, &format!("{} · {:.1} MB · {:.1} MB/s", label, mb, speed));
+                                    last_p = if total > 0 { frac } else { last_p };
+                                }
                             }
-                            Err(e) => { last_err = format!("read: {}", e); ok = false; break; }
+                            Err(e) => { last_err = format!("{}: read: {}", host, e); ok = false; break; }
                         }
                     }
                     if ok {
@@ -116,7 +144,7 @@ impl Net {
                         return Ok(());
                     }
                 }
-                Err(e) => { last_err = format!("{}", e); }
+                Err(e) => { last_err = format!("{}: {}", host, e); }
             }
             std::thread::sleep(Duration::from_millis(700));
         }
