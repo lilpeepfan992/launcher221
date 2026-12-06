@@ -30,6 +30,20 @@ impl Net {
         Net { agent }
     }
 
+    /// Extra-short agent for the LOCAL skin service: the Horizon engine blocks
+    /// on skinsrv answers (discovery, profiles, textures). Every upstream
+    /// fetch skinsrv makes must fail fast (seconds), otherwise a slow ely.by
+    /// freezes the game — the player gets stuck in a chunk and crashes out.
+    /// v5.1.4: skinsrv no longer uses Net::new() (120s read timeout!) anywhere.
+    pub fn skin() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .user_agent("launcher21/5.1 (Rust; linux+windows)")
+            .timeout_connect(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .build();
+        Net { agent }
+    }
+
     pub fn http_get(&self, url: &str) -> Result<Vec<u8>, String> {
         match self.agent.get(url).call() {
             Ok(r) => read_all(r),
