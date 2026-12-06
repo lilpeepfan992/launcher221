@@ -13,6 +13,10 @@ const CF_API: &str = "https://api.curseforge.com/v1";
 const CF_KEY: &str = "$2a$10$MK0NE.hyvGsiF9ZgWbMwuu5ArUu8cjmTSvV9u8..rTifYugvIZFEK";
 const HORIZON_MODS_PAGE: &str = "https://playhorizon.dev/mods";
 
+/// Site pages that appear as /mods/<slug> links but are not mods (they never
+/// have a release file and produced confusing "no release file" errors).
+const HORIZON_JUNK_SLUGS: &[&str] = &["policy", "submit", "mine", "hub", "docs", "stats"];
+
 // ============================================================ playhorizon.dev
 pub struct HEntry {
     pub slug: String, pub title: String, pub desc: String,
@@ -29,13 +33,14 @@ fn parse_downloads(s: &str) -> u64 {
 }
 
 /// Scrape the official Horizon mod catalog (one page, all entries).
-pub fn horizon_catalog(net: &Net) -> Result<Vec<HEntry>, String> {
-    let body = net.http_get(HORIZON_MODS_PAGE)
+pub fn horizon_catalog(_net: &Net) -> Result<Vec<HEntry>, String> {
+    let short = Net::short();
+    let body = short.http_get(HORIZON_MODS_PAGE)
         .map_err(|e| format!("playhorizon.dev is unreachable: {}", e))?;
     let h = String::from_utf8_lossy(&body).into_owned();
     let mut out = Vec::new();
     let mut rest = h.as_str();
-    while let Some(i) = rest.find("href=\"/mods/") {
+    while let Some(i) = rest.find("href=\"/mods/\"") {
         let tail = &rest[i + 12..];
         let Some(q) = tail.find('"') else { break };
         let slug = &tail[..q];
@@ -103,6 +108,7 @@ fn search_horizon(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     let q = req.query.to_lowercase();
     let want_shaders = req.kind == CatalogKind::Shaders;
     let mut all: Vec<CatalogItem> = cat.into_iter()
+        .filter(|e| !HORIZON_JUNK_SLUGS.contains(&e.slug.as_str()))
         .filter(|e| if want_shaders { is_horizon_shader(&e.etype) } else { is_horizon_mod(&e.etype) })
         .filter(|e| q.is_empty()
             || e.slug.to_lowercase().contains(&q)
@@ -131,22 +137,34 @@ fn search_horizon(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     Ok(res)
 }
 
-/// Resolve the .hmod release URL from a mod detail page.
-fn horizon_release_url(net: &Net, slug: &str) -> Result<(String, String), String> {
+/// Resolve the release file URL from a mod detail page. Horizon releases
+/// mods as .hmod, shader packs as .hshader, and resource/data packs and some
+/// shader packs as .zip — earlier the resolver accepted only .hmod, so EVERY
+/// shader install died with "no release file found on the mod page".
+fn horizon_release_url(_net: &Net, slug: &str) -> Result<(String, String), String> {
     let url = format!("https://playhorizon.dev/mods/{}", url_encode(slug));
-    let body = net.http_get(&url).map_err(|e| format!("mod page: {}", e))?;
+    let short = Net::short();
+    let body = short.http_get(&url).map_err(|e| format!("mod page ({}): {}", slug, e))?;
     let h = String::from_utf8_lossy(&body).into_owned();
-    // find dl.playhorizon.dev/mods/releases/<slug>-<ver>/<file>.hmod
+    // find dl.playhorizon.dev/mods/releases/<slug>-<ver>/<file>.<ext>
     let mut best: Option<String> = None;
+    let mut best_rank = 99u8; // 0 = .hmod, 1 = .hshader, 2 = .zip
     let mut rest = h.as_str();
     while let Some(i) = rest.find("dl.playhorizon.dev/mods/releases/") {
         let tail = &rest[i..];
         let end = tail.find('"').or_else(|| tail.find('\\')).unwrap_or(tail.len());
         let cand = tail[..end].trim_end_matches(['\\', '"']).to_string();
-        if cand.ends_with(".hmod") { best = Some(cand); }
+        let rank = if cand.ends_with(".hmod") { Some(0u8) }
+            else if cand.ends_with(".hshader") { Some(1u8) }
+            else if cand.ends_with(".zip") { Some(2u8) }
+            else { None };
+        if let Some(r) = rank {
+            if r < best_rank { best_rank = r; best = Some(cand); }
+        }
         rest = &rest[i + 33..];
     }
-    let file_url = best.ok_or("no release file found on the mod page")?;
+    let file_url = best.ok_or_else(|| format!(
+        "no release file on the playhorizon.dev page for '{}' (the mod has no downloadable file)", slug))?;
     // version from the path segment: releases/<slug>-<ver>/...
     let version = file_url.split("releases/").nth(1)
         .and_then(|s| s.split('/').next())
@@ -156,14 +174,15 @@ fn horizon_release_url(net: &Net, slug: &str) -> Result<(String, String), String
 }
 
 // ============================================================ curseforge
-fn cf_get(net: &Net, path: &str) -> Result<Value, String> {
-    let body = net.http_get_headers(&format!("{}{}", CF_API, path),
+fn cf_get(_net: &Net, path: &str) -> Result<Value, String> {
+    let short = Net::short();
+    let body = short.http_get_headers(&format!("{}{}", CF_API, path),
         &[("x-api-key", CF_KEY), ("Accept", "application/json")])
         .map_err(|e| format!("CurseForge: {}", e))?;
     serde_json::from_slice(&body).map_err(|_| "CurseForge: malformed response".to_string())
 }
 
-fn search_curseforge(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
+fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     // classId 17 = Minecraft Worlds (maps)
     let sort_field = match req.sort.as_str() {
         "downloads" => 6, "newest" | "updated" => 3, _ => 2,
@@ -173,7 +192,7 @@ fn search_curseforge(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String
     if !req.query.is_empty() {
         url += &format!("&searchFilter={}", url_encode(&req.query));
     }
-    let j = cf_get(net, &url[CF_API.len()..])?;
+    let j = cf_get(_net, &url[CF_API.len()..])?;
     let mut res = req.clone();
     res.results.clear();
     res.total = j.pointer("/pagination/totalCount").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -218,7 +237,7 @@ pub fn facets_json(kind: &CatalogKind, categories: &[String]) -> String {
     format!("[{}]", groups.join(","))
 }
 
-fn search_modrinth(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
+fn search_modrinth(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     let mut url = format!(
         "https://api.modrinth.com/v2/search?limit={}&offset={}&query={}&facets={}",
         LIMIT, req.offset, url_encode(&req.query), url_encode(&facets_json(&req.kind, &req.categories)));
@@ -228,7 +247,8 @@ fn search_modrinth(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> 
         "updated" => url += "&index=updated",
         _ => url += "&index=relevance",
     }
-    let body = net.http_get(&url).map_err(|e| format!("Modrinth is unreachable: {}", e))?;
+    let short = Net::short();
+    let body = short.http_get(&url).map_err(|e| format!("Modrinth is unreachable: {}", e))?;
     let j: Value = serde_json::from_slice(&body).map_err(|_| "malformed response".to_string())?;
     let mut res = req.clone();
     res.results.clear();
@@ -279,14 +299,16 @@ pub fn do_install(core: &SharedCore, net: &Net,
     }
 }
 
-/// Horizon mods/shaders: download the .hmod into game/horizon-mods/
+/// Horizon mods/shaders: download the release file into game/horizon-mods/
 fn install_hmod(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
     let hmods_dir = core.lock().unwrap().paths.hmods_dir.clone();
     let (url, version) = match horizon_release_url(net, &item.slug) {
         Ok(v) => v, Err(e) => return e,
     };
-    let fname = format!("{}{}.hmod", item.slug,
-        if version.is_empty() { String::new() } else { format!("-{}", version) });
+    // keep the real extension: .hmod (mods), .hshader (shader packs), .zip
+    let ext = url.rsplit('.').next().unwrap_or("hmod").to_lowercase();
+    let fname = format!("{}{}.{}", item.slug,
+        if version.is_empty() { String::new() } else { format!("-{}", version) }, ext);
     let dest = hmods_dir.join(&fname);
     match net.http_download(&url, &dest, &fname, progress) {
         Ok(()) => {
@@ -297,7 +319,9 @@ fn install_hmod(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &Pro
     }
 }
 
-/// CurseForge map: pick the newest file, download via the redirect endpoint,
+/// CurseForge map: pick the newest file, download via the direct CDN url
+/// (api.curseforge.com's own download endpoint returns 404 for most files
+/// since mid-2025 — the file objects carry a ready edge.forgecdn.net link),
 /// unpack the world zip into game/saves/
 fn install_curseforge_map(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
     let (cache_dir, saves_dir) = {
@@ -320,12 +344,26 @@ fn install_curseforge_map(core: &SharedCore, net: &Net, item: &CatalogItem, prog
     let fid = f.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
     let fname = f.get("fileName").and_then(|v| v.as_str())
         .unwrap_or(&format!("cf-map-{}.zip", mid)).to_string();
-    let url = format!("{}/mods/{}/file/{}/download", CF_API, mid, fid);
-    let dest = cache_dir.join(format!("cfmap_{}", fname));
-    match net.http_download_headers(&url, &dest, &fname,
-        &[("x-api-key", CF_KEY), ("Accept", "application/octet-stream")], progress) {
+    // 1) the API's own downloadUrl (already edge.forgecdn.net, url-encoded)
+    let mut url = f.get("downloadUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // 2) fallback: build the edge.forgecdn.net path from id + filename
+    if url.is_empty() {
+        let enc = url_encode(&fname);
+        url = format!("https://edge.forgecdn.net/files/{}/{}/{}", fid / 1000, fid % 1000, enc);
+    }
+    let dest = cache_dir.join(format!("cfmap_{}", fname.replace('/', "_")));
+    let headers: [(&str, &str); 2] = [("x-api-key", CF_KEY), ("Accept", "application/octet-stream")];
+    let mut err = String::new();
+    match net.http_download_headers(&url, &dest, &fname, &headers, progress) {
         Ok(()) => {}
-        Err(e) => return format!("download error: {}", e),
+        Err(e1) => {
+            err = e1;
+            // 3) last resort: the old api endpoint (still works for some files)
+            let url3 = format!("{}/mods/{}/file/{}/download", CF_API, mid, fid);
+            if net.http_download_headers(&url3, &dest, &fname, &headers, progress).is_err() {
+                return format!("download error: {}", err);
+            }
+        }
     }
     let worldname = install_map_zip(&dest, &item.title, &saves_dir);
     match worldname {
@@ -338,19 +376,36 @@ fn install_curseforge_map(core: &SharedCore, net: &Net, item: &CatalogItem, prog
     }
 }
 
-/// Resource packs: Modrinth (only remaining Modrinth use)
+/// Resource packs: Modrinth (only remaining Modrinth use). The version list
+/// is filtered to MC_VERSION when the pack has such a build; packs without a
+/// build for it fall back to their latest version instead of failing.
 fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
     let rp_dir = core.lock().unwrap().paths.rp_dir.clone();
-    let u = format!("https://api.modrinth.com/v2/project/{}/version?game_versions={}",
-                    item.id, url_encode(&format!("[\"{}\"]", MC_VERSION)));
-    let body = match net.http_get(&u) {
-        Ok(b) => b, Err(e) => return format!("failed to list versions: {}", e),
+    let list_versions = |filtered: bool| -> Result<Vec<Value>, String> {
+        let u = if filtered {
+            format!("https://api.modrinth.com/v2/project/{}/version?game_versions={}",
+                    item.id, url_encode(&format!("[\"{}\"]", MC_VERSION)))
+        } else {
+            format!("https://api.modrinth.com/v2/project/{}/version", item.id)
+        };
+        let short = Net::short();
+        let body = short.http_get(&u).map_err(|e| format!("failed to list versions: {}", e))?;
+        let j: Value = serde_json::from_slice(&body).map_err(|_| "malformed versions response".to_string())?;
+        Ok(j.as_array().cloned().unwrap_or_default())
     };
-    let j: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v, Err(_) => return "malformed versions response".into(),
+    let mut arr = match list_versions(true) {
+        Ok(a) if !a.is_empty() => a,
+        _ => {
+            say(core, &format!("{} has no {} build — installing the latest version", item.title, MC_VERSION));
+            match list_versions(false) {
+                Ok(a) if !a.is_empty() => a,
+                _ => return "no downloadable versions".into(),
+            }
+        }
     };
-    let arr = match j.as_array() { Some(a) => a, None => return format!("no build for {}", MC_VERSION) };
-    if arr.is_empty() { return format!("no build for {}", MC_VERSION); }
+    // Modrinth lists newest first; keep that order
+    arr.sort_by_key(|v| v.get("date_published").and_then(|d| d.as_str()).unwrap_or("").to_string());
+    arr.reverse();
     let v = &arr[0];
     let files = v.get("files").and_then(|f| f.as_array());
     let mut file: Option<&Value> = None;
@@ -366,6 +421,75 @@ fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progr
         Ok(()) => { say(core, &format!("Resource pack installed: {}", filename)); String::new() }
         Err(e) => format!("download error: {}", e),
     }
+}
+
+// -------------------------------------------------------------- local files
+/// Install a local file picked/dropped by the user (Mods / Maps / Resource
+/// packs / Shaders tabs). The content type is detected from the archive, not
+/// from the extension:
+///   zip with level.dat            -> game/saves/<title>
+///   zip with pack.mcmeta          -> game/resourcepacks/
+///   zip with shaders/ folder      -> game/horizon-mods/ (Horizon shader pack)
+///   .hmod / .hshader / .jar / .hshader-zip otherwise -> game/horizon-mods/
+pub fn install_local(core: &SharedCore, _net: &Net, path: &std::path::Path,
+                     _progress: &ProgressFn) -> Result<String, String> {
+    let (hmods_dir, rp_dir, saves_dir) = {
+        let c = core.lock().unwrap();
+        (c.paths.hmods_dir.clone(), c.paths.rp_dir.clone(), c.paths.saves_dir.clone())
+    };
+    if !path.is_file() {
+        return Err(format!("file not found: {}", path.display()));
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = name.to_lowercase();
+    let is_zip = raw.starts_with(&[0x50, 0x4b]) || lower.ends_with(".zip");
+    if is_zip {
+        // inspect the zip
+        let cur = std::io::Cursor::new(&raw);
+        if let Ok(mut z) = zip::ZipArchive::new(cur) {
+            let mut has_level = false;
+            let mut has_packmc = false;
+            let mut has_shaders = false;
+            for i in 0..z.len() {
+                if let Ok(e) = z.by_index(i) {
+                    let n = e.name();
+                    if n.ends_with("level.dat") { has_level = true; }
+                    if n.ends_with("pack.mcmeta") { has_packmc = true; }
+                    if n.starts_with("shaders/") || n.contains("/shaders/") { has_shaders = true; }
+                }
+            }
+            if has_level {
+                let title = name.trim_end_matches(".zip").to_string();
+                return match install_map_zip(path, &title, &saves_dir) {
+                    Some(w) => Ok(format!("Map installed: game/saves/{}", w)),
+                    None => Err("the archive has no world inside (no level.dat)".into()),
+                };
+            }
+            if has_packmc && !has_shaders {
+                crate::util::mkdir_p(&rp_dir);
+                let dest = rp_dir.join(&name);
+                std::fs::write(&dest, &raw).map_err(|e| format!("write: {}", e))?;
+                return Ok(format!("Resource pack installed: game/resourcepacks/{}", name));
+            }
+            if has_shaders {
+                crate::util::mkdir_p(&hmods_dir);
+                let dest = hmods_dir.join(&name);
+                std::fs::write(&dest, &raw).map_err(|e| format!("write: {}", e))?;
+                return Ok(format!("Shader pack installed: game/horizon-mods/{}", name));
+            }
+            return Err("the zip has no world (level.dat), resource pack (pack.mcmeta) or shader pack (shaders/) inside".into());
+        }
+        return Err("broken zip archive".into());
+    }
+    // non-zip: mods and Horizon shader packs by extension
+    if lower.ends_with(".hmod") || lower.ends_with(".hshader") || lower.ends_with(".jar") {
+        crate::util::mkdir_p(&hmods_dir);
+        let dest = hmods_dir.join(&name);
+        std::fs::write(&dest, &raw).map_err(|e| format!("write: {}", e))?;
+        return Ok(format!("Mod installed: game/horizon-mods/{}", name));
+    }
+    Err("unsupported file type — use .zip (map/pack/shader), .hmod, .hshader or .jar".into())
 }
 
 pub fn install_map_zip(zip_path: &std::path::Path, title: &str, saves_dir: &std::path::Path) -> Option<String> {
