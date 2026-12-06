@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.1.4";
+pub const LAUNCHER_VERSION: &str = "5.1.5";
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
@@ -417,21 +417,40 @@ fn job_skin_check(core: &SharedCore, _net: &crate::net::Net) {
         let mut ok_all = true;
         match net.http_get(&format!("{}/minecraft/client", base)) {
             Ok(b) => {
-                let ok = serde_json::from_slice::<serde_json::Value>(&b).ok()
+                let res = serde_json::from_slice::<serde_json::Value>(&b).ok();
+                let ok = res.as_ref()
                     .map(|j| j.pointer("/discovery/session/endpoints/getByName/uri").is_some())
                     .unwrap_or(false);
-                if ok { say(core, "OK: skin service is up, discovery exposes getByName"); }
+                // v5.1.5: the profiles group is what makes the engine accept
+                // our texture URLs and resolve other players
+                let prof_ok = res.as_ref()
+                    .map(|j| {
+                        j.pointer("/discovery/profiles/endpoints/getByName/uri").is_some()
+                        && j.pointer("/discovery/profiles/endpoints/getTexture/uri").is_some()
+                        && j.pointer("/discovery/profiles/endpoints/getTexture/validUri").and_then(|v| v.as_bool()) == Some(true)
+                    }).unwrap_or(false);
+                if ok && prof_ok { say(core, "OK: skin service is up, discovery exposes session + profiles (getTexture validUri)"); }
+                else if ok { say(core, "FAIL: discovery misses the profiles group (getTexture/validUri) — the engine will reject all skins"); ok_all = false; }
                 else { say(core, "FAIL: skin service answered, but the discovery document is wrong"); ok_all = false; }
             }
             Err(e) => { say(core, &format!("FAIL: skin service unreachable on port {}: {}", port, e)); return false; }
         }
-        // 2) own profile carries a skin?
+        // 2) own profile carries a skin? (+ privileges unlock)
         match net.http_get(&format!("{}/minecraft/profile", base)) {
             Ok(b) => {
                 if crate::skinsrv::profile_has_skin(&b) {
                     say(core, "OK: your own profile resolves to a skin (ely.by or custom)");
                 } else {
                     say(core, "WARN: your own profile has NO skin — the game will show the default Steve/Alex. Apply a skin on ely.by or in the launcher (Play page), then re-check.");
+                    ok_all = false;
+                }
+                let priv_ok = serde_json::from_slice::<serde_json::Value>(&b).ok()
+                    .map(|j| j.pointer("/privileges/multiplayerServer/enabled").and_then(|v| v.as_bool()) == Some(true))
+                    .unwrap_or(false);
+                if priv_ok {
+                    say(core, "OK: profile grants multiplayer + realms (buttons will be enabled)");
+                } else {
+                    say(core, "FAIL: profile does not grant multiplayer privileges");
                     ok_all = false;
                 }
             }
@@ -578,7 +597,12 @@ fn job_install(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind, item
         set_item_state(&core2, &kind2, &key2, 1, p as f32, &format!("downloading {}", label));
     };
     let err = crate::catalog::do_install(core, net, kind.clone(), &item, &prog);
-    if err.is_empty() { return; }
+    if err.is_empty() {
+        // v5.1.5: mark the item DONE — previously the row kept showing
+        // "downloading …" forever even after a successful install.
+        set_item_state(core, &kind, &key, 2, 1.0, "installed");
+        return;
+    }
     set_item_state(core, &kind, &key, 3, 0.0, &err);
     say(core, &format!("Install failed: {}", err));
 }
