@@ -1,4 +1,4 @@
-// ui.rs — launcher21 GUI v5.1: English UI, headings only, creeper logo,
+// ui.rs — launcher21 GUI v5.1.1: English UI, headings only, creeper logo,
 // 7 sidebar pages (Home / Play / Mods / Resource Packs / Maps / Shaders / Settings),
 // redesigned sign-in gate, stable keyboard focus, medium player avatar.
 // UI reads a snapshot of state each frame and queues actions; actions run without holding locks.
@@ -677,6 +677,14 @@ impl App {
                     CatalogKind::Shaders => "Search Horizon shaders...",
                 })
                 .desired_width(ui.available_width() - 320.0_f32));
+            // persist keystrokes back into core: the UI state (Snap) is rebuilt from
+            // core every frame, so a local-only buffer is re-initialized from the old
+            // query each frame and every typed character visually disappears.
+            if resp.changed() {
+                if let Ok(mut c) = self.core.lock() {
+                    c.pages[kind.idx()].query = q.clone();
+                }
+            }
             let search_now = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 || ui.button("Search").clicked();
             if search_now {
