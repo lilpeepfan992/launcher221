@@ -9,6 +9,11 @@
 //   B  OnlineMode::lan         -> je -> jmp (offline players can host)
 //   U1 lan::Shared::try_admit  -> count := 0, max := 20 (up to 20 players,
 //                                 was 2 — a third join kicked someone)
+//   U4 server settings default -> max_players := 20 (the settings struct is
+//                                 built with 2; every consumer — the relay
+//                                 advertisement, the guest list, the UI —
+//                                 reads that default, so U1 alone was not
+//                                 enough: hosts still saw a 2-player world)
 //   U2 friends::host::carry    -> unlimited guest sessions
 //   U3 friends::host::share    -> unlimited relay joins
 //   D1 discovery endpoint      -> local launcher skin service (ely.by skins)
@@ -26,6 +31,7 @@ pub struct PatchReport {
     pub u1: bool,
     pub u2: bool,
     pub u3: bool,
+    pub u4: bool,
     pub d1: bool,
     pub d2: bool,
     pub d3: bool,
@@ -33,12 +39,13 @@ pub struct PatchReport {
 }
 
 impl PatchReport {
-    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 && self.d3 && self.d4 }
+    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.u4 && self.d1 && self.d2 && self.d3 && self.d4 }
     pub fn failed(&self) -> String {
         let mut f = vec![];
         if !self.a { f.push("license"); }
         if !self.b { f.push("lan-host"); }
         if !self.u1 { f.push("player-limit"); }
+        if !self.u4 { f.push("player-limit-default"); }
         if !self.u2 { f.push("relay-carry"); }
         if !self.u3 { f.push("relay-share"); }
         if !self.d1 { f.push("skin-discovery"); }
@@ -377,6 +384,66 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
     (u1, u2, u3)
 }
 
+// ---------------------------------------------------------------- patch U4
+/// The server settings struct is constructed with max players = 2. U1 already
+/// forces the admit gate to 20, but every OTHER consumer (the relay "world is
+/// full" advertisement, the guest list, the in-game settings panel) reads the
+/// setting itself — so a hosted world still behaved as 2-player. Rewrite the
+/// constructor's immediate 2 -> 20. Same size, one site per platform:
+///   mov rcx, [reg2 + 0xdf8]; mov dword [rcx + 0x2d0], 2   (x64, Nov-22 build)
+fn patch_u4(d: &mut [u8]) -> bool {
+    let pat: &[u8] = &[0x48, 0x8b, b'?', 0xf8, 0x0d, 0x00, 0x00,
+                       0xc7, 0x81, 0xd0, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+    let hits = find_all_wc(d, pat);
+    if hits.len() != 1 { return false; }
+    let h = hits[0];
+    let imm = h + 13; // last 4 bytes are the imm32 little-endian `2`
+    if d[imm..imm + 4] == [0x14, 0x00, 0x00, 0x00] { return true; } // idempotent
+    if d[imm..imm + 4] != [0x02, 0x00, 0x00, 0x00] { return false; }
+    replace_at(d, imm, &[0x14, 0x00, 0x00, 0x00]); // 20
+    true
+}
+
+/// The port currently baked into the patched client (from the discovery URL
+/// "http://127.0.0.1:<port>/minecraft/client").
+pub fn current_embedded_port(d: &[u8]) -> Option<u16> {
+    let pat = b"127.0.0.1:";
+    let mut i = 0usize;
+    while let Some(p) = find_from(d, pat, i) {
+        let start = p + pat.len();
+        let mut e = start;
+        while e < d.len() && d[e].is_ascii_digit() && e - start < 5 { e += 1; }
+        if e - start == 5 && d[e..].starts_with(b"/minecraft/client") {
+            let s = std::str::from_utf8(&d[start..e]).ok()?;
+            if let Ok(v) = s.parse::<u16>() { if v >= 10000 { return Some(v); } }
+        }
+        i = p + 1;
+    }
+    None
+}
+
+/// Rewrite the embedded skin-service port in an ALREADY patched client.
+/// All five URL/template sites share the "127.0.0.1:<port>/" prefix; both the
+/// old and the new port are 5-digit, so the rewrite is strictly same-size.
+/// Returns true when the binary now points at `port`.
+pub fn repoint_port(d: &mut [u8], port: u16) -> bool {
+    let Some(old) = current_embedded_port(d) else { return false };
+    if old == port { return true; }
+    let old_s = format!("127.0.0.1:{}/", old);
+    let new_s = format!("127.0.0.1:{}/", port);
+    let oldb = old_s.as_bytes();
+    let newb = new_s.as_bytes();
+    if oldb.len() != newb.len() { return false; }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while let Some(p) = find_from(d, oldb, i) {
+        replace_at(d, p, newb);
+        n += 1;
+        i = p + newb.len();
+    }
+    n >= 5 && current_embedded_port(d) == Some(port)
+}
+
 // ---------------------------------------------------------------- patches D1/D2
 fn patch_skins(d: &mut [u8], port: u16) -> (bool, bool) {
     const DISC: &[u8] = b"https://discovery.minecraftservices.com/minecraft/client";
@@ -436,9 +503,10 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let a = patch_a(data, is_elf, &map_e, &map_p);
     let b = patch_b(data, is_elf, &map_e, &map_p);
     let (u1, u2, u3) = patch_u(data, is_elf);
+    let u4 = patch_u4(data);
     let (d1, d2) = patch_skins(data, port);
     let (d3, d4) = patch_textures(data);
-    PatchReport { a, b, u1, u2, u3, d1, d2, d3, d4 }
+    PatchReport { a, b, u1, u2, u3, u4, d1, d2, d3, d4 }
 }
 
 // ---------------------------------------------------------------- tests
@@ -447,9 +515,9 @@ mod tests {
     use super::*;
 
     const LINUX_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/linux-client-vanilla";
-    const LINUX_EXPECTED: &str = "e62c2a55538982fcc3be3e09f5b70ac7e3fd7c95dd15c26084955347a2f0c104";
+    const LINUX_EXPECTED: &str = "ff078f5c885da7132fbe27b4281ff580d35e6a26dc1554dc6be79e3cd0f0c3ed";
     const WIN_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/win-client-vanilla.exe";
-    const WIN_EXPECTED: &str = "d3fb86388c6da707155ea12ba6d0e8ae45b224b8c70caddec767d49fa609f179";
+    const WIN_EXPECTED: &str = "cdfbb0363d8a6446c76597ffb4b811e82d0ccdf22d0d58c4fb97bfefbff448a7";
 
     fn run(path: &str, is_elf: bool, expected: &str) {
         let data = match std::fs::read(path) {
@@ -459,8 +527,21 @@ mod tests {
         let mut buf = data;
         let rep = apply_all(&mut buf, is_elf, patch_port());
         assert!(rep.all_ok(), "patch steps incomplete: {}", rep.failed());
-        let got = crate::util::sha256_bytes(&buf);
-        assert_eq!(got, expected, "patched hash mismatch for {}", path);
+        let got_hex = crate::util::sha256_bytes(&buf);
+        if got_hex != expected {
+            // print the new gold so it can be pinned in engine_patch.rs / github.rs
+            eprintln!("NEW GOLD for {} (is_elf={}): {}", path, is_elf, got_hex);
+        }
+        assert_eq!(got_hex, expected, "patched hash mismatch for {}", path);
+        // port repoint sanity: the patched binary exposes its port and can be
+        // repointed to any other 5-digit port and back
+        let p0 = current_embedded_port(&buf).expect("embedded port readable");
+        assert_eq!(p0, patch_port());
+        let mut buf2 = buf.clone();
+        assert!(repoint_port(&mut buf2, 26233), "repoint to 26233");
+        assert_eq!(current_embedded_port(&buf2), Some(26233));
+        assert!(repoint_port(&mut buf2, patch_port()), "repoint back");
+        assert_eq!(buf2, buf, "repoint roundtrip must be byte-identical");
     }
 
     #[test]
