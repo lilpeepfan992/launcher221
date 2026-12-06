@@ -1,7 +1,9 @@
 // catalog.rs — content catalogs:
-//   Resource packs -> Modrinth (the only place Modrinth API is used)
+//   Resource packs -> Modrinth
+//   Shaders        -> Modrinth (project_type:shader; v5.1.4 — user request:
+//                     shader packs no longer come from playhorizon.dev)
 //   Maps            -> CurseForge (Minecraft Worlds, classId 17)
-//   Mods + Shaders  -> playhorizon.dev/mods (official Horizon catalog, .hmod)
+//   Mods            -> playhorizon.dev/mods (official Horizon catalog, .hmod)
 use crate::core::*;
 use crate::net::Net;
 use crate::util::*;
@@ -33,6 +35,9 @@ fn parse_downloads(s: &str) -> u64 {
 }
 
 /// Scrape the official Horizon mod catalog (one page, all entries).
+/// v5.1.4 fix: the page now links mods as href="/mods/<slug>" (no trailing
+/// slash on the slug); the old pattern href="/mods/" matched nothing and the
+/// Mods tab came back empty for everyone.
 pub fn horizon_catalog(_net: &Net) -> Result<Vec<HEntry>, String> {
     let short = Net::short();
     let body = short.http_get(HORIZON_MODS_PAGE)
@@ -40,11 +45,14 @@ pub fn horizon_catalog(_net: &Net) -> Result<Vec<HEntry>, String> {
     let h = String::from_utf8_lossy(&body).into_owned();
     let mut out = Vec::new();
     let mut rest = h.as_str();
-    while let Some(i) = rest.find("href=\"/mods/\"") {
-        let tail = &rest[i + 12..];
+    while let Some(i) = rest.find("href=\"/mods/") {
+        let tail = &rest[i + 12..]; // skip href="/mods/
         let Some(q) = tail.find('"') else { break };
         let slug = &tail[..q];
-        if slug.is_empty() || slug.contains('/') { rest = &tail[q..]; continue; }
+        if slug.is_empty() || slug.contains('/') || slug.contains('?') || slug.contains('#') {
+            rest = &tail[q..];
+            continue;
+        }
         let after = &tail[q..];
         let end = after.find("</li>").unwrap_or(after.len());
         let chunk = &after[..end.min(after.len())];
@@ -222,13 +230,17 @@ fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, Strin
     Ok(res)
 }
 
-// ============================================================ modrinth (packs)
-pub fn facets_json(kind: &CatalogKind, categories: &[String]) -> String {
-    let _ = kind; // only Packs reaches Modrinth now
-    let mut groups = vec![
-        format!("[\"versions:{}\"]", MC_VERSION),
-        "[\"project_type:resourcepack\"]".to_string(),
-    ];
+// ============================================================ modrinth (packs + shaders)
+fn facets_for(kind: &CatalogKind, categories: &[String]) -> String {
+    // Shader packs are almost never tagged with the game version we run, so
+    // the shader search does NOT filter by version (install falls back to the
+    // latest file). Resource packs keep the version filter.
+    let mut groups = if *kind == CatalogKind::Shaders {
+        vec!["[\"project_type:shader\"]".to_string()]
+    } else {
+        vec![format!("[\"versions:{}\"]", MC_VERSION),
+             "[\"project_type:resourcepack\"]".to_string()]
+    };
     let cats: Vec<String> = categories.iter().filter(|c| !c.is_empty())
         .map(|c| format!("\"categories:{}\"", c)).collect();
     if !cats.is_empty() {
@@ -237,10 +249,15 @@ pub fn facets_json(kind: &CatalogKind, categories: &[String]) -> String {
     format!("[{}]", groups.join(","))
 }
 
+/// kept for compatibility with older call sites/tests
+pub fn facets_json(kind: &CatalogKind, categories: &[String]) -> String {
+    facets_for(kind, categories)
+}
+
 fn search_modrinth(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     let mut url = format!(
         "https://api.modrinth.com/v2/search?limit={}&offset={}&query={}&facets={}",
-        LIMIT, req.offset, url_encode(&req.query), url_encode(&facets_json(&req.kind, &req.categories)));
+        LIMIT, req.offset, url_encode(&req.query), url_encode(&facets_for(&req.kind, &req.categories)));
     match req.sort.as_str() {
         "downloads" => url += "&index=downloads",
         "newest" => url += "&index=newest",
@@ -281,9 +298,9 @@ fn search_modrinth(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String>
 // ============================================================ dispatch
 pub fn search(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     match req.kind {
-        CatalogKind::Packs => search_modrinth(net, req),
+        CatalogKind::Packs | CatalogKind::Shaders => search_modrinth(net, req),
         CatalogKind::Maps => search_curseforge(net, req),
-        CatalogKind::Mods | CatalogKind::Shaders => search_horizon(net, req),
+        CatalogKind::Mods => search_horizon(net, req),
     }
 }
 
@@ -293,13 +310,15 @@ pub type ProgressFn = dyn Fn(f64, &str) + Send + Sync;
 pub fn do_install(core: &SharedCore, net: &Net,
                   kind: CatalogKind, item: &CatalogItem, progress: &ProgressFn) -> String {
     match kind {
-        CatalogKind::Mods | CatalogKind::Shaders => install_hmod(core, net, item, progress),
+        CatalogKind::Mods => install_hmod(core, net, item, progress),
+        CatalogKind::Shaders => install_modrinth_shader(core, net, item, progress),
         CatalogKind::Maps => install_curseforge_map(core, net, item, progress),
         CatalogKind::Packs => install_modrinth_pack(core, net, item, progress),
     }
 }
 
-/// Horizon mods/shaders: download the release file into game/horizon-mods/
+/// Horizon mods: download the release file into game/horizon-mods/
+/// (v5.1.4: mods stay on playhorizon.dev; shader packs moved to Modrinth).
 fn install_hmod(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
     let hmods_dir = core.lock().unwrap().paths.hmods_dir.clone();
     let (url, version) = match horizon_release_url(net, &item.slug) {
@@ -376,11 +395,11 @@ fn install_curseforge_map(core: &SharedCore, net: &Net, item: &CatalogItem, prog
     }
 }
 
-/// Resource packs: Modrinth (only remaining Modrinth use). The version list
-/// is filtered to MC_VERSION when the pack has such a build; packs without a
-/// build for it fall back to their latest version instead of failing.
-fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
-    let rp_dir = core.lock().unwrap().paths.rp_dir.clone();
+/// Modrinth: pick the newest version of a project and its primary file.
+/// The version list is filtered to MC_VERSION when the project has such a
+/// build; otherwise it falls back to the latest version instead of failing.
+fn modrinth_pick_file(core: &SharedCore, net: &Net, item: &CatalogItem,
+                      version_filtered: bool) -> Result<(String, String), String> {
     let list_versions = |filtered: bool| -> Result<Vec<Value>, String> {
         let u = if filtered {
             format!("https://api.modrinth.com/v2/project/{}/version?game_versions={}",
@@ -393,15 +412,16 @@ fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progr
         let j: Value = serde_json::from_slice(&body).map_err(|_| "malformed versions response".to_string())?;
         Ok(j.as_array().cloned().unwrap_or_default())
     };
-    let mut arr = match list_versions(true) {
+    let mut arr = match list_versions(version_filtered) {
         Ok(a) if !a.is_empty() => a,
-        _ => {
+        _ if version_filtered => {
             say(core, &format!("{} has no {} build — installing the latest version", item.title, MC_VERSION));
             match list_versions(false) {
                 Ok(a) if !a.is_empty() => a,
-                _ => return "no downloadable versions".into(),
+                _ => return Err("no downloadable versions".into()),
             }
         }
+        _ => return Err("no downloadable versions".into()),
     };
     // Modrinth lists newest first; keep that order
     arr.sort_by_key(|v| v.get("date_published").and_then(|d| d.as_str()).unwrap_or("").to_string());
@@ -413,12 +433,43 @@ fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progr
         file = fs.iter().find(|f| f.get("primary").and_then(|p| p.as_bool()).unwrap_or(false))
             .or_else(|| fs.first());
     }
-    let file = match file { Some(f) => f, None => return "file not found".into() };
+    let file = match file { Some(f) => f, None => return Err("file not found".into()) };
     let url = file.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let filename = file.get("filename").and_then(|v| v.as_str()).unwrap_or("file").to_string();
+    if url.is_empty() { return Err("file not found".into()); }
+    Ok((url, filename))
+}
+
+/// Resource packs: Modrinth, installed into game/resourcepacks/.
+fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
+    let rp_dir = core.lock().unwrap().paths.rp_dir.clone();
+    let (url, filename) = match modrinth_pick_file(core, net, item, true) {
+        Ok(v) => v, Err(e) => return e,
+    };
     let dest = rp_dir.join(&filename);
     match net.http_download(&url, &dest, &filename, progress) {
         Ok(()) => { say(core, &format!("Resource pack installed: {}", filename)); String::new() }
+        Err(e) => format!("download error: {}", e),
+    }
+}
+
+/// Shader packs: Modrinth ONLY (v5.1.4), installed into game/horizon-mods/
+/// like manual shader installs — the engine loads shader packs from there.
+fn install_modrinth_shader(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
+    let hmods_dir = core.lock().unwrap().paths.hmods_dir.clone();
+    // shader packs are rarely tagged with our game version — go straight for
+    // the latest release (the helper retries unfiltered when the filtered
+    // list comes back empty, so try unfiltered first and fall back cleanly)
+    let (url, filename) = match modrinth_pick_file(core, net, item, false) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !filename.to_lowercase().ends_with(".zip") {
+        return format!("unexpected shader file '{}' (expected a .zip shader pack)", filename);
+    }
+    let dest = hmods_dir.join(&filename);
+    match net.http_download(&url, &dest, &filename, progress) {
+        Ok(()) => { say(core, &format!("Shader pack installed: game/horizon-mods/{}", filename)); String::new() }
         Err(e) => format!("download error: {}", e),
     }
 }

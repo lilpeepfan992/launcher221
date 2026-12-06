@@ -7,9 +7,10 @@
 //   A  auth::has_joined        -> zeroed 48-byte Result (offline invite-code
 //                                 sessions work, "failed to verify username" gone)
 //   B  OnlineMode::lan         -> je -> jmp (offline players can host)
-//   U1 lan::Shared::try_admit  -> count := 0, max := 20 (up to 20 players,
-//                                 was 2 — a third join kicked someone)
-//   U4 server settings default -> max_players := 20 (the settings struct is
+//   U1 lan::Shared::try_admit  -> count := 0, max := 100 (up to 100 players,
+//                                 was 2 — a third join kicked someone;
+//                                 v5.1.4 raises the cap 20 -> 100 per request)
+//   U4 server settings default -> max_players := 100 (the settings struct is
 //                                 built with 2; every consumer — the relay
 //                                 advertisement, the guest list, the UI —
 //                                 reads that default, so U1 alone was not
@@ -334,17 +335,18 @@ fn patch_b(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<Pe
 
 // ---------------------------------------------------------------- patches U1/U2/U3
 fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
-    // U1: try_admit — count load + max load [+ test al,al] -> count=0, max=20
+    // U1: try_admit — count load + max load [+ test al,al] -> count=0, max=100
+    // (v5.1.4: the imm32 of `mov rdx, N` is 0x64 = 100; was 0x14 = 20)
     let variants: [(&[u8], &[u8], usize); 3] = [
         // linux (Nov-22 nightly): mov rcx,[r14+0x38]; mov rdx,[r14+0x2d0]; test al,al
         (b"\x49\x8b\x4e\x38\x49\x8b\x96\xd0\x02\x00\x00\x84\xc0",
-         b"\x31\xc9\x90\x90\x48\xc7\xc2\x14\x00\x00\x00\x84\xc0", 1),
+         b"\x31\xc9\x90\x90\x48\xc7\xc2\x64\x00\x00\x00\x84\xc0", 1),
         // windows Nov-30 build: mov rcx,[r13+0x208]; mov rdx,[r13+0x260]
         (b"\x49\x8b\x8d\x08\x02\x00\x00\x49\x8b\x95\x60\x02\x00\x00",
-         b"\x31\xc9\x90\x90\x90\x90\x90\x48\xc7\xc2\x14\x00\x00\x00", 2),
+         b"\x31\xc9\x90\x90\x90\x90\x90\x48\xc7\xc2\x64\x00\x00\x00", 2),
         // windows Nov-22 build: mov rcx,[r13+0x38]; mov rdx,[r13+0x2d0]; test al,al
         (b"\x49\x8b\x4d\x38\x49\x8b\x95\xd0\x02\x00\x00\x84\xc0",
-         b"\x31\xc9\x90\x90\x48\xc7\xc2\x14\x00\x00\x00\x84\xc0", 2),
+         b"\x31\xc9\x90\x90\x48\xc7\xc2\x64\x00\x00\x00\x84\xc0", 2),
     ];
     let mut u1 = false;
     for (pat, rep, expect) in variants {
@@ -386,10 +388,10 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
 
 // ---------------------------------------------------------------- patch U4
 /// The server settings struct is constructed with max players = 2. U1 already
-/// forces the admit gate to 20, but every OTHER consumer (the relay "world is
+/// forces the admit gate to 100, but every OTHER consumer (the relay "world is
 /// full" advertisement, the guest list, the in-game settings panel) reads the
 /// setting itself — so a hosted world still behaved as 2-player. Rewrite the
-/// constructor's immediate 2 -> 20. Same size, one site per platform:
+/// constructor's immediate 2 -> 100. Same size, one site per platform:
 ///   mov rcx, [reg2 + 0xdf8]; mov dword [rcx + 0x2d0], 2   (x64, Nov-22 build)
 fn patch_u4(d: &mut [u8]) -> bool {
     let pat: &[u8] = &[0x48, 0x8b, b'?', 0xf8, 0x0d, 0x00, 0x00,
@@ -398,9 +400,14 @@ fn patch_u4(d: &mut [u8]) -> bool {
     if hits.len() != 1 { return false; }
     let h = hits[0];
     let imm = h + 13; // last 4 bytes are the imm32 little-endian `2`
-    if d[imm..imm + 4] == [0x14, 0x00, 0x00, 0x00] { return true; } // idempotent
+    if d[imm..imm + 4] == [0x64, 0x00, 0x00, 0x00] { return true; } // idempotent (100)
+    if d[imm..imm + 4] == [0x14, 0x00, 0x00, 0x00] {
+        // v5.1.3 patch residue (20): still upgrade to 100
+        replace_at(d, imm, &[0x64, 0x00, 0x00, 0x00]);
+        return true;
+    }
     if d[imm..imm + 4] != [0x02, 0x00, 0x00, 0x00] { return false; }
-    replace_at(d, imm, &[0x14, 0x00, 0x00, 0x00]); // 20
+    replace_at(d, imm, &[0x64, 0x00, 0x00, 0x00]); // 100
     true
 }
 
@@ -515,9 +522,9 @@ mod tests {
     use super::*;
 
     const LINUX_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/linux-client-vanilla";
-    const LINUX_EXPECTED: &str = "ff078f5c885da7132fbe27b4281ff580d35e6a26dc1554dc6be79e3cd0f0c3ed";
+    const LINUX_EXPECTED: &str = "49e0f14c66d21bbf08e7665ce53c0a70b2ed810af9f0c51e5ca361d0860d929b";
     const WIN_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/win-client-vanilla.exe";
-    const WIN_EXPECTED: &str = "cdfbb0363d8a6446c76597ffb4b811e82d0ccdf22d0d58c4fb97bfefbff448a7";
+    const WIN_EXPECTED: &str = "45b6a6dec2deff938408a66a452987c6e2ac705a8b4a5d6bf96f9fa24cdaebdd";
 
     fn run(path: &str, is_elf: bool, expected: &str) {
         let data = match std::fs::read(path) {
