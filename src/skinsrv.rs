@@ -455,8 +455,9 @@ mod tests {
         let d: serde_json::Value = serde_json::from_slice(&net.http_get(&format!("{}/minecraft/client", b)).unwrap()).unwrap();
         assert!(d.pointer("/discovery/session/endpoints/getByName/uri").is_some(), "getByName missing");
 
-        // 2) other player by NAME (ely.by -> proxy): nerodaga has a slim skin
-        let prof = net.http_get(&format!("{}/profileByName/nerodaga", b)).unwrap();
+        // 2) other player by NAME (ely.by -> proxy): lilpeepfan- is a known
+        //    ely.by account with a skin (the old fixture nerodaga is gone)
+        let prof = net.http_get(&format!("{}/profileByName/lilpeepfan-", b)).unwrap();
         let t2 = b64get(&prof);
         let u2 = t2.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap().to_string();
         eprintln!("byName skin url: {}", u2);
