@@ -1,4 +1,4 @@
-launcher21 v5.1 — исходный код (Rust)
+launcher21 v5.1.6 — исходный код (Rust)
 
 Сборка Linux:
   cargo build --release           (получите target/release/launcher21)
@@ -16,12 +16,12 @@ launcher21 v5.1 — исходный код (Rust)
   mojang.rs       загрузка файлов игры (клиент/сервер/ассеты/библиотеки, SHA-1)
   java.rs         JDK 25 (Adoptium) — скачивание и распаковка
   engine.rs       horizon-prepare (--check/--prepare) и запуск клиента (--session-stdin), Java-режим
-  engine_patch.rs патчи движка Horizon: лимит 20 игроков, офлайн-сессии по коду,
+  engine_patch.rs патчи движка Horizon: лимит 100 игроков, офлайн-сессии по коду,
                   скины ely.by (GOLD-хеши пропатченного клиента)
   github.rs       провайдер движка: скачивание архивов из engine/ этого репозитория,
                   проверка sha256, автопочинка повреждённых файлов
   skinsrv.rs      локальный HTTP-прокси скинов/плащей (ely.by + textures.minecraft.net),
-                  /texture/<id> и /profile/<name>, лимит 20 игроков, офлайн-сессии
+                  /texture/<id> и /profile/<name>, лимит 100 игроков, офлайн-сессии
   session.rs      вход ely.by без пароля + offline UUID (MD5)
   catalog.rs      каталоги контента: моды/шейдеры .hmod (playhorizon.dev),
                   карты (CurseForge), ресурспаки (Modrinth); только Java 26.3
