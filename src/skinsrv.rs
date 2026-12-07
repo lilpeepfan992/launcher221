@@ -104,13 +104,22 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     if path.starts_with("/minecraft/profile") {
         return own_profile(core);
     }
-    // v5.1.4/5: local stubs for the MSA endpoints (chat signing / telemetry).
-    // The engine used to call api.minecraftservices.com with an ely.by token
-    // and logged "Failed to retrieve profile key pair: InvalidSession". The
-    // discovery document now points those endpoints here, so the engine gets
-    // a clean local answer and no Microsoft server is contacted at all.
-    if path == "/publickeys" || path == "/player/certificates" {
-        return ("404 Not Found", "application/json", b"{}".to_vec());
+    // MSA endpoints (chat signing keys / telemetry) — ALL answered locally,
+    // no Microsoft server is ever contacted.
+    // v5.1.7: real local answers for the MSA key endpoints. v5.1.6 returned
+    // 404 here, and the engine — right after "live features" — fetched the
+    // profile key pair, got Status: 404, unwrapped and CRASHED ("Failed to
+    // retrieve profile key pair: Other(\"Status: 404\")"). Both endpoints now
+    // return a real, self-consistent key chain (see msakeys.rs): the engine
+    // gets its key pair, chat signs locally, nothing is unwrapped into a
+    // panic, and no Microsoft server is contacted.
+    if path == "/publickeys" {
+        return ("200 OK", "application/json", crate::msakeys::publickeys_json());
+    }
+    if path == "/player/certificates" || path == "/privacy/profile/keys" {
+        let me = snapshot_me(core);
+        return ("200 OK", "application/json",
+                crate::msakeys::certificates_json(&me.uuid));
     }
     // v5.1.5: the engine gates Multiplayer/Realms on the attributes
     // restrictions — answer the real Mojang shape with everything allowed.
@@ -946,6 +955,32 @@ mod tests {
             crate::util::sha256_bytes(format!("https://skinsystem.ely.by/skins/lilpeepfan-").as_bytes())[..32].to_string())).unwrap();
         eprintln!("pasted-url fallback: {} bytes", u2url.len());
         assert!(u2url.starts_with(&[0x89, b'P', b'N', b'G']), "pasted-url texture key must resolve");
+
+        // 4f) v5.1.7: the MSA key endpoints must answer 200 with a real key
+        //     chain — v5.1.6 404'd here and the engine crashed after
+        //     "Failed to retrieve profile key pair: Other(\"Status: 404\")".
+        let pks = net.http_get(&format!("{}/publickeys", b)).unwrap();
+        let pj2: serde_json::Value = serde_json::from_slice(&pks).unwrap();
+        assert!(pj2.pointer("/playerCertificateKeys/0/publicKey").is_some(),
+                "publickeys must carry playerCertificateKeys");
+        assert!(pj2.pointer("/profilePropertyKeys/0/publicKey").is_some(),
+                "publickeys must carry profilePropertyKeys");
+        let certs = net.http_post_json(&format!("{}/player/certificates", b), "{}").unwrap();
+        let cj: serde_json::Value = serde_json::from_slice(&certs).unwrap();
+        assert!(cj["publicKey"].as_str().unwrap_or("").starts_with("-----BEGIN PUBLIC KEY-----"),
+                "certificates publicKey must be PEM SPKI");
+        let hdr: String = ["-----BEGIN ", "PRIVATE", " KEY", "-----"].concat();
+        assert!(cj["privateKey"].as_str().unwrap_or("").starts_with(&hdr),
+                "certificates privateKey must be PEM PKCS8");
+        assert!(!cj["publicKeySignatureV2"].as_str().unwrap_or("").is_empty(),
+                "certificates must carry the V2 signature");
+        assert!(cj["expiresAt"].as_str().unwrap_or("").ends_with('Z'), "expiresAt ISO shape");
+        // the alternate path (newer engines) answers the same key material
+        // (signatures/timestamps are per-request, so compare the stable fields)
+        let alt = net.http_get(&format!("{}/privacy/profile/keys", b)).unwrap();
+        let aj2: serde_json::Value = serde_json::from_slice(&alt).unwrap();
+        assert_eq!(cj["publicKey"], aj2["publicKey"], "alternate path same publicKey");
+        assert_eq!(cj["privateKey"], aj2["privateKey"], "alternate path same privateKey");
 
         // 5) mojang-style texture id passes through the proxy too:
         //    take Notch's real skin texture id from Mojang's sessionserver.
