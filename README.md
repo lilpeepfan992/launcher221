@@ -4,6 +4,7 @@ A zero-dependency game launcher for **Rust Minecraft** (Horizon engine — Minec
 
 ## Features
 
+- **No crash on startup** — v5.1.7: the engine's profile key pair fetch (`/player/certificates`, `/publickeys`) used to 404 and the engine crashed right after "live features ready"; the local service now serves a real RSA-4096 key pair (Mojang wire format, RSASSA-PSS(SHA256) V2 signature closed against the served `/publickeys`), so chat is signed locally and nothing is unwrapped into a panic.
 - **ely.by authorization** — sign in with a nickname only, or with an e-mail/nickname + password. Registration opens ely.by in the browser. Passwords are never stored (session token only).
 - **Skins** — your skin and the skins of ALL other players load from ely.by in game (built-in local skin/discovery service, profiles.getTexture validUri + local texture proxy). Change your skin in the launcher without leaving it (URL, file or ely.by nickname).
 - **Up to 100 players** — invite-code multiplayer admits up to **100 players** (the stock engine capped at 2; v5.1.3 raised it to 20, v5.1.4+ to 100 — the admit gate AND the default server setting). The Mojang license check is disabled: offline ("pirate") sessions can host, create invite codes and join, no license required.
@@ -44,7 +45,7 @@ engine/               official Horizon nightly archives (downloaded by the launc
 
 ```
 cargo build --release                                    # Linux
-cargo build --release --target x86_64-pc-windows-gnu     # Windows (mingw-w64)
+cargo build --release --target x86_64-pc-windows-gnullvm # Windows (llvm-mingw)
 ```
 
 ## Credits
