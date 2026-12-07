@@ -25,18 +25,20 @@ const LINUX_ARCHIVE_SHA: &str = "55b17afb54469b2075951b6085d99e8410319af52eb7426
 const WIN_ARCHIVE_SHA: &str = "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5";
 const LINUX_VANILLA_CLIENT_SHA: &str = "579585dd22fc9a23491fed12f1960220855311635b472561001522ee9d4941ab";
 const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0eabac324ad2d744e9cad83";
-/// accepted patched client hashes (v5.1.4: 100 players + player-limit default
-/// (U4) + offline sessions + ely.by skin service + local texture proxy D3/D4).
+/// accepted patched client hashes (v5.1.6 chain: 100 players + player-limit
+/// default (U4) + offline sessions + ely.by skin service + local texture
+/// proxy (D3/D4) + local realms host (patch E)).
+/// OLDER CHAINS (v5.1.3 20-players, v5.1.4/v5.1.5 without E) are NOT
+/// accepted: a first v5.1.6 run re-downloads and re-patches the engine
+/// automatically (forced upgrade).
 /// NOTE: a client repointed to a non-default skinsrv port (launch-time port
 /// fix) has a different hash — engine_ok also accepts it via the structural
 /// check below.
 const PATCHED_LINUX: &[&str] = &[
-    "ff078f5c885da7132fbe27b4281ff580d35e6a26dc1554dc6be79e3cd0f0c3ed", // v5.1.3 chain (20 players)
-    "49e0f14c66d21bbf08e7665ce53c0a70b2ed810af9f0c51e5ca361d0860d929b", // v5.1.4 chain (100 players)
+    "416719895d9d1960e41e37b973ee54f04994f66bf00fd7a03df9a974a5c8c1bc", // v5.1.6 chain
 ];
 const PATCHED_WIN: &[&str] = &[
-    "cdfbb0363d8a6446c76597ffb4b811e82d0ccdf22d0d58c4fb97bfefbff448a7",  // v5.1.3 chain (U4, 20)
-    "45b6a6dec2deff938408a66a452987c6e2ac705a8b4a5d6bf96f9fa24cdaebdd",  // v5.1.4 chain (100 players)
+    "b4c984781f718cac29a1002a5f07b23ade66d375c71ac066089f1688b9c71375",  // v5.1.6 chain
 ];
 const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the real one via env
 
@@ -119,20 +121,29 @@ fn wasm_alias(bin_dir: &std::path::Path) {
 /// of the known patch chain — its hash differs, but the patch markers are
 /// still in place).
 pub fn engine_ok(core: &SharedCore) -> bool {
-    let c = core.lock().unwrap();
-    if !c.paths.client_bin.is_file() || !c.paths.prepare_bin.is_file() { return false; }
+    let (bin_dir, client_bin, prepare_bin) = {
+        let c = core.lock().unwrap();
+        (c.paths.bin_dir.clone(), c.paths.client_bin.clone(), c.paths.prepare_bin.clone())
+    };
+    if !client_bin.is_file() || !prepare_bin.is_file() { return false; }
     // v5.1.2: also require the official engine layout (prepare reads mods/ and
     // exporters/ beside itself); older bare installs self-repair on next run.
     let exe = if cfg!(windows) { ".exe" } else { "" };
     for r in required_engine_files(exe) {
-        if !c.paths.bin_dir.join(r).is_file() { return false; }
+        if !bin_dir.join(r).is_file() { return false; }
     }
-    let sha = crate::util::sha256_of_file(&c.paths.client_bin);
-    if accepted_patched_hashes().iter().any(|h| *h == sha) { return true; }
+    // v5.1.5b fast path: size+mtime match the verified stamp => skip hashing
+    if client_matches_stamp(&client_bin, &bin_dir) { return true; }
+    let sha = crate::util::sha256_of_file(&client_bin);
+    if accepted_patched_hashes().iter().any(|h| *h == sha) {
+        // cache the verified state so the next launch skips the 173 MB hash
+        refresh_client_stamp(&bin_dir, &client_bin, None);
+        return true;
+    }
     // structural acceptance: the binary was repointed to the live skinsrv
     // port at launch, so its hash is not in the pinned list — verify the
     // patch markers directly instead of re-downloading every run.
-    structurally_patched(&c.paths.client_bin)
+    structurally_patched(&client_bin)
 }
 
 /// Marker-based check that a client binary carries the launcher21 patch
@@ -141,16 +152,73 @@ fn structurally_patched(client: &std::path::Path) -> bool {
     match std::fs::read(client) { Ok(d) => client_patched_bytes(&d), Err(_) => false }
 }
 
+/// v5.1.5b: stamp file caching the last verified client hash
+/// (engine/.l21-client-stamp: size, mtime secs, sha). Hashing the ~173 MB
+/// client on EVERY launch added seconds to startup; with a valid stamp the
+/// launch skips the hash completely (and a changed/corrupt file fails the
+/// size+mtime match and is re-hashed anyway).
+fn stamp_path(bin_dir: &std::path::Path) -> std::path::PathBuf {
+    bin_dir.join(".l21-client-stamp")
+}
+
+fn stat_client(p: &std::path::Path) -> Option<(u64, i64)> {
+    let md = std::fs::metadata(p).ok()?;
+    let mt = md.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((md.len(), mt))
+}
+
+fn read_stamp(p: &std::path::Path) -> Option<(u64, i64, String)> {
+    let t = std::fs::read_to_string(p).ok()?;
+    let mut it = t.trim().split_whitespace();
+    let size = it.next()?.parse::<u64>().ok()?;
+    let mtime = it.next()?.parse::<i64>().ok()?;
+    let sha = it.next()?.to_string();
+    Some((size, mtime, sha))
+}
+
+fn write_stamp(p: &std::path::Path, size: u64, mtime: i64, sha: &str) {
+    let _ = std::fs::write(p, format!("{} {} {}", size, mtime, sha));
+}
+
+/// True when the client binary matches the last verified stamp (size+mtime).
+/// Safe: the stamp is written ONLY right after this launcher has verified the
+/// binary itself (fresh patch chain, or the launch-time port repoint of an
+/// already verified client). A corrupt/edited file fails the size+mtime match
+/// and falls through to the full hash + structural check.
+fn client_matches_stamp(client_bin: &std::path::Path, bin_dir: &std::path::Path) -> bool {
+    let Some((size, mtime)) = stat_client(client_bin) else { return false };
+    let Some((ssize, smtime, _)) = read_stamp(&stamp_path(bin_dir)) else { return false };
+    size == ssize && mtime == smtime
+}
+
+/// Refresh the verified-client stamp (after patching or a port repoint).
+pub fn refresh_client_stamp(bin_dir: &std::path::Path, client: &std::path::Path,
+                            data: Option<&[u8]>) {
+    let Some((size, mtime)) = stat_client(client) else { return };
+    let sha = match data {
+        Some(d) => crate::util::sha256_bytes(d),
+        None => crate::util::sha256_of_file(client),
+    };
+    write_stamp(&stamp_path(bin_dir), size, mtime, &sha);
+}
+
 /// Byte-level patch-chain check (also used at launch for diagnostics).
+/// v5.1.6: ALSO requires the realms-host marker (patch E) — an old
+/// v5.1.3/v5.1.4/v5.1.5 chain fails this check and the engine is
+/// re-downloaded/re-patched automatically (forced upgrade to the current
+/// 100-player + realms + skins chain).
 pub fn client_patched_bytes(d: &[u8]) -> bool {
     let mov100 = b"\x48\xc7\xc2\x64\x00\x00\x00";
     let u4_100 = b"\xc7\x81\xd0\x02\x00\x00\x64\x00\x00\x00"; // mov dword [rcx+0x2d0],100
     let expect_mov100 = if cfg!(windows) { 2 } else { 1 };
     // current_embedded_port matches only "127.0.0.1:<5 digits>/minecraft/client",
     // which does not exist in a vanilla binary — a strong patch marker.
+    let Some(port) = crate::engine_patch::current_embedded_port(d) else { return false };
+    let realms = format!("127.0.0.1:{}/realms", port);
     crate::engine_patch::find_all(d, mov100).len() >= expect_mov100
         && crate::engine_patch::find_all(d, u4_100).len() >= 1
-        && crate::engine_patch::current_embedded_port(d).is_some()
+        && crate::engine_patch::find_all(d, realms.as_bytes()).len() >= 1
 }
 
 /// Make sure the engine is ready: patched client + prepare. Downloads and
@@ -182,18 +250,24 @@ fn ensure_engine_impl(core: &SharedCore, net: &Net, force: bool) -> bool {
     set_progress(core, Some((0.0_f32, "engine download".into())));
     let arch_path = cache.join(s.archive_url);
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    // v5.1.6: two mirrors + 4 attempts + a long-idle agent — the 77 MB engine
+    // archive must survive a slow/flaky first-run connection (v5.1.5 broke
+    // this with the 35 s catalog timeout: "Engine download failed").
+    let mirrors = [CDN, "https://github.com/lilpeepfan992/launcher221/raw/main/engine"];
+    'outer: for attempt in 0..4 {
         if attempt > 0 { say(core, "Retrying the engine download..."); }
-        let url = format!("{}/{}", CDN, s.archive_url);
-        match net.http_download(&url, &arch_path, "engine", &|frac, _| {
-            set_progress(core, Some((frac as f32 * 0.85_f32, "engine download".into())));
-        }) {
-            Ok(()) => {}
-            Err(e) => { last_err = e; continue; }
+        for mirror in mirrors {
+            let url = format!("{}/{}", mirror, s.archive_url);
+            match net.http_download_long(&url, &arch_path, "engine", &|frac, _| {
+                set_progress(core, Some((frac as f32 * 0.85_f32, "engine download".into())));
+            }) {
+                Ok(()) => {}
+                Err(e) => { last_err = e; continue; }
+            }
+            let sha = crate::util::sha256_of_file(&arch_path);
+            if sha == s.archive_sha { last_err.clear(); break 'outer; }
+            last_err = format!("archive checksum mismatch (got {})", &sha[..16.min(sha.len())]);
         }
-        let sha = crate::util::sha256_of_file(&arch_path);
-        if sha == s.archive_sha { last_err.clear(); break; }
-        last_err = format!("archive checksum mismatch (got {})", &sha[..16.min(sha.len())]);
     }
     if !last_err.is_empty() {
         say(core, &format!("Engine download failed: {}", last_err));
@@ -212,6 +286,9 @@ fn ensure_engine_impl(core: &SharedCore, net: &Net, force: bool) -> bool {
     let _ = std::fs::remove_file(&arch_path);
     match res {
         Ok(()) => {
+            // v5.1.5b: remember the verified client so the next launch skips
+            // the full 173 MB hash (engine_ok fast path).
+            refresh_client_stamp(&bin_dir, &bin_dir.join(if cfg!(windows) { "client.exe" } else { "client" }), None);
             set_progress(core, None);
             say(core, "Engine ready (launcher21 patch: up to 100 players, offline invite codes).");
             true
@@ -380,13 +457,15 @@ fn verify_patched(buf: &[u8], is_elf: bool, rep: &crate::engine_patch::PatchRepo
     let expect_mov100 = if is_elf { 1 } else { 2 };
     let disc = format!("http://127.0.0.1:{}/minecraft/client", crate::engine_patch::patch_port());
     let prof = format!("http://127.0.0.1:{}/minecraft/profile", crate::engine_patch::patch_port());
+    let realms = format!("http://127.0.0.1:{}/realms", crate::engine_patch::patch_port());
     let n100 = find_all(buf, mov100).len();
     let nu4 = find_all(buf, u4_100).len();
     let nd = find_all(buf, disc.as_bytes()).len();
     let np = find_all(buf, prof.as_bytes()).len();
-    if n100 < expect_mov100 || nu4 < 1 || nd < 2 || np < 1 {
-        return Err(format!("patch verification failed (mov100 {}/{}, u4 {}, disc {}, prof {})",
-                           n100, expect_mov100, nu4, nd, np));
+    let nr = find_all(buf, realms.as_bytes()).len();
+    if n100 < expect_mov100 || nu4 < 1 || nd < 2 || np < 1 || nr < 1 {
+        return Err(format!("patch verification failed (mov100 {}/{}, u4 {}, disc {}, prof {}, realms {})",
+                           n100, expect_mov100, nu4, nd, np, nr));
     }
     if !rep.all_ok() {
         // non-fatal: engine updated upstream, patched subset still applied
