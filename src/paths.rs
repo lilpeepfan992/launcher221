@@ -15,6 +15,7 @@ pub struct AppPaths {
     pub game_dir: PathBuf,      // data/game
     pub mods_dir: PathBuf,      // data/game/mods
     pub hmods_dir: PathBuf,     // data/game/horizon-mods (native .hmod)
+    pub shaders_dir: PathBuf,   // data/game/shaderpacks (engine reads this folder)
     pub rp_dir: PathBuf,        // data/game/resourcepacks
     pub saves_dir: PathBuf,     // data/game/saves
     pub maps_dir: PathBuf,      // data/game/maps (installed maps landing)
@@ -57,6 +58,7 @@ impl AppPaths {
             game_dir: game_dir.clone(),
             mods_dir: game_dir.join("mods"),
             hmods_dir: game_dir.join("horizon-mods"),
+            shaders_dir: game_dir.join("shaderpacks"),
             rp_dir: game_dir.join("resourcepacks"),
             saves_dir: game_dir.join("saves"),
             maps_dir: game_dir.join("maps"),
@@ -74,9 +76,9 @@ impl AppPaths {
     pub fn create_dirs(&self) {
         for d in [&self.data, &self.mc, &self.libs, &self.assets, &self.versions,
                   &self.prepared, &self.java_root, &self.natives_dir, &self.skins,
-                  &self.game_dir, &self.mods_dir, &self.hmods_dir, &self.rp_dir,
-                  &self.saves_dir, &self.maps_dir, &self.datapacks_dir, &self.cache,
-                  &self.icons_cache, &self.logs_dir] {
+                  &self.game_dir, &self.mods_dir, &self.hmods_dir, &self.shaders_dir,
+                  &self.rp_dir, &self.saves_dir, &self.maps_dir, &self.datapacks_dir,
+                  &self.cache, &self.icons_cache, &self.logs_dir] {
             crate::util::mkdir_p(d);
         }
     }
