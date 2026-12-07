@@ -326,7 +326,7 @@ fn install_hmod(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &Pro
     };
     // keep the real extension: .hmod (mods), .hshader (shader packs), .zip
     let ext = url.rsplit('.').next().unwrap_or("hmod").to_lowercase();
-    let fname = format!("{}{}{}", item.slug,
+    let fname = format!("{}{}.{}", item.slug,
         if version.is_empty() { String::new() } else { format!("-{}", version) }, ext);
     let dest = hmods_dir.join(&fname);
     match net.http_download(&url, &dest, &fname, progress) {
