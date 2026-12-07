@@ -10,8 +10,37 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 // ---------------------------------------------------------------- prepare
+/// v5.1.5b: `prepared/.l21-ready` caches the last successful prepare check
+/// (manifest size + mtime). prepare --check hashes the whole prepared tree
+/// and made every launch slow; when the manifest hasn't changed the check is
+/// skipped. A manual re-check (or a changed manifest) falls back to --check.
+fn ready_stamp_path(prepared: &Path) -> PathBuf { prepared.join(".l21-ready") }
+
+fn ready_stamp_matches(prepared: &Path) -> bool {
+    let manifest = prepared.join("horizon-resources.json");
+    let Ok(text) = std::fs::read_to_string(ready_stamp_path(prepared)) else { return false };
+    let mut it = text.trim().split_whitespace();
+    let (Some(sz), Some(mt)) = (it.next().and_then(|v| v.parse::<u64>().ok()),
+                                it.next().and_then(|v| v.parse::<i64>().ok())) else { return false };
+    let Ok(md) = std::fs::metadata(&manifest) else { return false };
+    let dur = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    match dur { Some(d) => md.len() == sz && d.as_secs() as i64 == mt, None => false }
+}
+
+fn write_ready_stamp(prepared: &Path) {
+    let manifest = prepared.join("horizon-resources.json");
+    if let Ok(md) = std::fs::metadata(&manifest) {
+        if let Some(dur) = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+            let _ = std::fs::write(ready_stamp_path(prepared),
+                                   format!("{} {}", md.len(), dur.as_secs() as i64));
+        }
+    }
+}
+
 pub fn resources_ready(core: &SharedCore, prepared: &Path, base: &Path) -> bool {
     if !prepared.is_dir() { return false; }
+    // v5.1.5b fast path: manifest unchanged since the last successful check
+    if ready_stamp_matches(prepared) { return true; }
     let prepare_bin = {
         let c = core.lock().unwrap();
         c.paths.prepare_bin.clone()
@@ -96,6 +125,8 @@ pub fn run_prepare(core: &SharedCore, _net: &Net, version_json: &Path, java_home
         say(core, &format!("horizon-prepare exited with code {}\n{}", code, tail_last.join("\n")));
         return false;
     }
+    // v5.1.5b: stamp the verified resources so launches skip prepare --check
+    write_ready_stamp(&prepared);
     say(core, "Game resources are ready.");
     true
 }
@@ -162,24 +193,30 @@ fn ensure_brand_pack(core: &SharedCore) {
 /// port was taken on this machine (another launcher copy, a Windows reserved
 /// port range), the skin service silently binds another one and skins of all
 /// players stop loading. Rewriting the 5-digit port in place is same-size.
-fn repoint_client_port(core: &SharedCore, port: u16) {
-    let client_bin = {
+/// v5.1.5b: operates on the ALREADY loaded bytes (the launch used to read the
+/// ~173 MB binary twice — once for diagnostics, once here), and refreshes the
+/// verified-client stamp so the next launch skips the full hash.
+fn repoint_client_port(core: &SharedCore, data: &mut Vec<u8>) -> bool {
+    let (client_bin, bin_dir) = {
         let c = core.lock().unwrap();
-        c.paths.client_bin.clone()
+        (c.paths.client_bin.clone(), c.paths.bin_dir.clone())
     };
-    let Ok(mut data) = std::fs::read(&client_bin) else { return };
-    let cur = match crate::engine_patch::current_embedded_port(&data) {
+    let cur = match crate::engine_patch::current_embedded_port(data) {
         Some(p) => p,
-        None => return, // not patched / unknown layout — nothing to do
+        None => return false, // not patched / unknown layout — nothing to do
     };
-    if cur == port { return; }
-    if !crate::engine_patch::repoint_port(&mut data, port) {
+    let port = { let c = core.lock().unwrap(); c.skinsrv_port };
+    if cur == port { return false; }
+    if !crate::engine_patch::repoint_port(data, port) {
         say(core, &format!("Warning: could not repoint the engine to skin service port {}", port));
-        return;
+        return false;
     }
-    if write_file(&client_bin, &data) {
+    if crate::util::write_file(&client_bin, data) {
+        crate::github::refresh_client_stamp(&bin_dir, &client_bin, Some(data));
         say(core, &format!("Engine skin service repointed to port {} (was {})", port, cur));
+        return true;
     }
+    false
 }
 
 pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
@@ -189,20 +226,22 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     };
     mkdir_p(&logs_dir);
     ensure_brand_pack(core);
-    // v5.1.4: surface the patch state — a stale/unpatched client used to show
-    // up as "only 2 players can join" and default skins with no explanation.
-    match std::fs::read(&client_bin) {
-        Ok(d) => {
-            let patched = crate::github::client_patched_bytes(&d);
-            let emb = crate::engine_patch::current_embedded_port(&d);
-            if patched {
-                say(core, &format!("Engine patch chain: OK (100-player limit, offline sessions, skins on 127.0.0.1:{})",
-                    emb.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
-            } else {
-                say(core, "Warning: the engine client is NOT launcher21-patched (skins + 100-player limit inactive). It will be re-patched on the next launch.");
-            }
+    // v5.1.4: surface the patch state; v5.1.5b: ONE read of the ~173 MB binary
+    // feeds both the diagnostics and the live-port repoint (the double read
+    // added several seconds to every launch).
+    let mut client_data = std::fs::read(&client_bin).unwrap_or_default();
+    if !client_data.is_empty() {
+        let patched = crate::github::client_patched_bytes(&client_data);
+        let emb = crate::engine_patch::current_embedded_port(&client_data);
+        if patched {
+            say(core, &format!("Engine patch chain: OK (100-player limit, offline sessions, skins on 127.0.0.1:{})",
+                emb.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
+        } else {
+            say(core, "Warning: the engine client is NOT launcher21-patched (skins + 100-player limit inactive). It will be re-patched on the next launch.");
         }
-        Err(_) => {}
+        if patched {
+            repoint_client_port(core, &mut client_data);
+        }
     }
     let (w, h, fullscreen, server) = {
         let c = core.lock().unwrap();
@@ -225,11 +264,9 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     cmd.env("HORIZON_PLAYER_NAME", &sess.name);
     // point the engine at our local discovery/skin service: this is what makes
     // ALL ely.by skins (own + friends) render inside the game, even offline
+    // (the baked-in port was already repointed above, on the same read)
     let port = { let c = core.lock().unwrap(); c.skinsrv_port };
     if port > 0 {
-        // first: rewrite the port baked into the patched binary (fixes skins
-        // when 26230 was busy and the service bound another port)
-        repoint_client_port(core, port);
         cmd.env("HORIZON_API_DISCOVERY", format!("http://127.0.0.1:{}/minecraft/client", port));
         say(core, &format!("Skin service: 127.0.0.1:{} (ely.by skins for all players)", port));
     }
