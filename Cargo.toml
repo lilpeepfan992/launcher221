@@ -1,6 +1,6 @@
 [package]
 name = "launcher21"
-version = "5.1.6"
+version = "5.1.7"
 edition = "2021"
 description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
 [profile.release]
@@ -22,3 +22,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 tar = "0.4"
 flate2 = "1"
+ring = "0.17"

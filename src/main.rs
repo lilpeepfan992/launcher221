@@ -12,6 +12,7 @@ mod engine_patch;
 mod github;
 mod java;
 mod mojang;
+mod msakeys;
 mod net;
 mod paths;
 mod session;
