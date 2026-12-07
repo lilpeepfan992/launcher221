@@ -76,6 +76,21 @@ impl Net {
         self.http_download_headers(url, dest, label, &[], progress)
     }
 
+    /// v5.1.6: download with a LONG idle window — the 77 MB engine archive on
+    /// a slow connection must not die with the catalog's 35 s timeout. A 75 s
+    /// read-idle window + 4 attempts (the caller retries) makes the first run
+    /// survive flaky networks; no internal retry loop (caller controls it).
+    pub fn http_download_long(&self, url: &str, dest: &Path, label: &str,
+                              progress: &dyn Fn(f64, &str)) -> Result<(), String> {
+        self.http_download_with_agent(url, dest, label, &[],
+            ureq::AgentBuilder::new()
+                .user_agent("launcher21/5.1 (Rust; linux+windows)")
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(Duration::from_secs(75))
+                .timeout_write(Duration::from_secs(75))
+                .build(), progress)
+    }
+
     /// Download with extra request headers (e.g. CurseForge x-api-key). Retries x3.
     /// v5.1.5: dedicated download agent — a stalled CDN connection now errors
     /// after ~35s instead of 120s (3 retries used to hang an item for 6
@@ -84,13 +99,20 @@ impl Net {
     pub fn http_download_headers(&self, url: &str, dest: &Path, label: &str,
                                  headers: &[(&str, &str)],
                                  progress: &dyn Fn(f64, &str)) -> Result<(), String> {
-        if let Some(par) = dest.parent() { crate::util::mkdir_p(par); }
         let dl_agent = ureq::AgentBuilder::new()
             .user_agent("launcher21/5.1 (Rust; linux+windows)")
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(35))
             .timeout_write(Duration::from_secs(35))
             .build();
+        self.http_download_with_agent(url, dest, label, headers, dl_agent, progress)
+    }
+
+    fn http_download_with_agent(&self, url: &str, dest: &Path, label: &str,
+                                headers: &[(&str, &str)],
+                                dl_agent: ureq::Agent,
+                                progress: &dyn Fn(f64, &str)) -> Result<(), String> {
+        if let Some(par) = dest.parent() { crate::util::mkdir_p(par); }
         let host = url.split("//").nth(1).unwrap_or(url)
             .split('/').next().unwrap_or(url).to_string();
         let mut last_err = String::new();
