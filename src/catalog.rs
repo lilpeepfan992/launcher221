@@ -326,7 +326,7 @@ fn install_hmod(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &Pro
     };
     // keep the real extension: .hmod (mods), .hshader (shader packs), .zip
     let ext = url.rsplit('.').next().unwrap_or("hmod").to_lowercase();
-    let fname = format!("{}{}.{}", item.slug,
+    let fname = format!("{}{}{}", item.slug,
         if version.is_empty() { String::new() } else { format!("-{}", version) }, ext);
     let dest = hmods_dir.join(&fname);
     match net.http_download(&url, &dest, &fname, progress) {
@@ -453,10 +453,13 @@ fn install_modrinth_pack(core: &SharedCore, net: &Net, item: &CatalogItem, progr
     }
 }
 
-/// Shader packs: Modrinth ONLY (v5.1.4), installed into game/horizon-mods/
-/// like manual shader installs — the engine loads shader packs from there.
+/// Shader packs: Modrinth ONLY (v5.1.4), installed into game/shaderpacks/ —
+/// v5.1.5b: THE ENGINE READS shader packs from the "shaderpacks" folder next
+/// to saves/ (confirmed in the engine binary: 62 "shaderpacks" strings);
+/// horizon-mods is only for .hmod mods, so packs placed there never showed up
+/// in the game or in the user's folder.
 fn install_modrinth_shader(core: &SharedCore, net: &Net, item: &CatalogItem, progress: &ProgressFn) -> String {
-    let hmods_dir = core.lock().unwrap().paths.hmods_dir.clone();
+    let sp_dir = core.lock().unwrap().paths.shaders_dir.clone();
     // shader packs are rarely tagged with our game version — go straight for
     // the latest release (the helper retries unfiltered when the filtered
     // list comes back empty, so try unfiltered first and fall back cleanly)
@@ -467,9 +470,9 @@ fn install_modrinth_shader(core: &SharedCore, net: &Net, item: &CatalogItem, pro
     if !filename.to_lowercase().ends_with(".zip") {
         return format!("unexpected shader file '{}' (expected a .zip shader pack)", filename);
     }
-    let dest = hmods_dir.join(&filename);
+    let dest = sp_dir.join(&filename);
     match net.http_download(&url, &dest, &filename, progress) {
-        Ok(()) => { say(core, &format!("Shader pack installed: game/horizon-mods/{}", filename)); String::new() }
+        Ok(()) => { say(core, &format!("Shader pack installed: game/shaderpacks/{}", filename)); String::new() }
         Err(e) => format!("download error: {}", e),
     }
 }
@@ -480,13 +483,13 @@ fn install_modrinth_shader(core: &SharedCore, net: &Net, item: &CatalogItem, pro
 /// from the extension:
 ///   zip with level.dat            -> game/saves/<title>
 ///   zip with pack.mcmeta          -> game/resourcepacks/
-///   zip with shaders/ folder      -> game/horizon-mods/ (Horizon shader pack)
-///   .hmod / .hshader / .jar / .hshader-zip otherwise -> game/horizon-mods/
+///   zip with shaders/ folder      -> game/shaderpacks/ (engine's shader folder)
+///   .hmod / .jar otherwise        -> game/horizon-mods/
 pub fn install_local(core: &SharedCore, _net: &Net, path: &std::path::Path,
                      _progress: &ProgressFn) -> Result<String, String> {
-    let (hmods_dir, rp_dir, saves_dir) = {
+    let (hmods_dir, sp_dir, rp_dir, saves_dir) = {
         let c = core.lock().unwrap();
-        (c.paths.hmods_dir.clone(), c.paths.rp_dir.clone(), c.paths.saves_dir.clone())
+        (c.paths.hmods_dir.clone(), c.paths.shaders_dir.clone(), c.paths.rp_dir.clone(), c.paths.saves_dir.clone())
     };
     if !path.is_file() {
         return Err(format!("file not found: {}", path.display()));
@@ -524,10 +527,10 @@ pub fn install_local(core: &SharedCore, _net: &Net, path: &std::path::Path,
                 return Ok(format!("Resource pack installed: game/resourcepacks/{}", name));
             }
             if has_shaders {
-                crate::util::mkdir_p(&hmods_dir);
-                let dest = hmods_dir.join(&name);
+                crate::util::mkdir_p(&sp_dir);
+                let dest = sp_dir.join(&name);
                 std::fs::write(&dest, &raw).map_err(|e| format!("write: {}", e))?;
-                return Ok(format!("Shader pack installed: game/horizon-mods/{}", name));
+                return Ok(format!("Shader pack installed: game/shaderpacks/{}", name));
             }
             return Err("the zip has no world (level.dat), resource pack (pack.mcmeta) or shader pack (shaders/) inside".into());
         }
