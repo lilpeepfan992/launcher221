@@ -930,7 +930,8 @@ mod tests {
                    "privileges property payload wrong");
 
         // 4c) v5.1.5: profiles.getManyByName (POST batch resolve)
-        let many = net.http_post_json(&format!("{}/profilesByName", b), r"#[\"lilpeepfan-\",\"__no_such_user_xyz__\"]"#).unwrap();
+        let body = serde_json::to_string(&vec!["lilpeepfan-", "__no_such_user_xyz__"]).unwrap();
+        let many = net.http_post_json(&format!("{}/profilesByName", b), &body).unwrap();
         let ma: serde_json::Value = serde_json::from_slice(&many).unwrap();
         eprintln!("profilesByName: {}", ma);
         assert!(ma.as_array().map(|a| a.iter().any(|e| e.get("name").and_then(|v| v.as_str()) == Some("lilpeepfan-"))).unwrap_or(false),
