@@ -84,7 +84,7 @@ fn serve(listener: TcpListener, core: SharedCore) {
                 }
                 body.truncate(cl);
             }
-            let (status, ctype, rbody) = route(&core, &path_q, &method, &body);
+            let (status, ctype, rbody) = route(&core, &path_q, &method, &body, &path);
             let hdr = format!(
                 "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 status, ctype, rbody.len());
@@ -100,7 +100,7 @@ fn find_hdr_end(req: &[u8]) -> Option<usize> {
     (0..req.len().saturating_sub(3)).find(|&i| &req[i..i + 4] == b"\r\n\r\n")
 }
 
-fn route(core: &SharedCore, path: &str, method: &str, body: &[u8]) -> (&'static str, &'static str, Vec<u8>) {
+fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) -> (&'static str, &'static str, Vec<u8>) {
     if path.starts_with("/minecraft/profile") {
         return own_profile(core);
     }
@@ -114,16 +114,69 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8]) -> (&'static 
     }
     // v5.1.5: the engine gates Multiplayer/Realms on the attributes
     // restrictions — answer the real Mojang shape with everything allowed.
+    // Ground truth (disassembly of horizon_client_render::auth::
+    // fetch_account_status + ban_notice::parse_properties): the engine GETs
+    // discovery "player"/"getAttributes" and reads JSON pointers
+    // /privileges/multiplayerServer/enabled (bool), /friends/acceptInvites
+    // (bool), /banStatus/bannedScopes/MULTIPLAYER (BanDetails) and
+    // /profileActions from the ATTRIBUTES body. Without "privileges" the
+    // Multiplayer and Realms buttons stay greyed out.
     if path == "/player/attributes" {
         return ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
+            "pageVersion": "v2",
             "saltingKeyVersion": 1,
             "particles": "all",
             "permissionsLayerId": "1",
             "chatRestriction": "NONE",
             "multiplayerRestriction": "NONE",
+            "privileges": {
+                "onlineChat": { "enabled": true },
+                "multiplayerServer": { "enabled": true },
+                "multiplayerRealms": { "enabled": true },
+                "telemetry": { "enabled": false }
+            },
+            "friends": { "acceptInvites": true },
             "banStatus": { "bannedScopes": {} },
-            "roleName": "UNRESTRICTED"
+            "roleName": "UNRESTRICTED",
+            "profileActions": []
         })).unwrap_or_default());
+    }
+    // v5.1.6: session join / hasJoined — LOCAL always-success. The engine
+    // calls session.join before connecting to a code-hosted world; pointing
+    // it at ely.by with an invalid/offline token aborted the join ("Failed
+    // to verify username"). Both endpoints now answer locally: pirate
+    // (offline) players can join invite-code worlds, no Mojang/ely.by round
+    // trip, no license check.
+    if path == "/session/join" {
+        return ("204 No Content", "application/json", Vec::new());
+    }
+    if path == "/session/hasJoined" {
+        // GET .../hasJoined?username=<name>&serverId=<hash> — vanilla returns
+        // the full profile on success and 204 when the player never joined.
+        // We always answer success with the offline UUID of that name.
+        let name = raw.split('?').nth(1).unwrap_or("")
+            .split('&').find_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                if k.eq_ignore_ascii_case("username") { Some(v.to_string()) } else { None }
+            }).unwrap_or_default();
+        if name.is_empty() { return ("204 No Content", "application/json", Vec::new()); }
+        let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
+        return ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
+            "id": id, "name": name,
+            "properties": [{"name": "textures", "value": ""}]
+        })).unwrap_or_default());
+    }
+    // v5.1.6: patch E repoints the Realms host here. Realms is a paid
+    // Microsoft service — answer with an empty world list so the Realms
+    // screen opens instantly instead of hanging on a dead endpoint.
+    if path.starts_with("/realms") {
+        if path.contains("/worlds") {
+            return ("200 OK", "application/json", b"{\"servers\":[]}".to_vec());
+        }
+        if path.contains("/terms") || path.contains("/agree") {
+            return ("204 No Content", "application/json", Vec::new());
+        }
+        return ("200 OK", "application/json", b"{}".to_vec());
     }
     if path == "/presence" || path == "/player/report" {
         return ("200 OK", "application/json", b"{}".to_vec());
@@ -197,7 +250,7 @@ fn snapshot_me(core: &SharedCore) -> Me {
 }
 
 /// Mojang-style discovery document; every endpoint the engine might call
-/// points at the local service (or straight at ely.by for session verify).
+/// points at the local service.
 /// v5.1.5 — the full real-Mojang schema (fetched live from
 /// discovery.minecraftservices.com with UA mojang/launcher):
 ///   authentication: getPublicKeys, loginXbox
@@ -214,7 +267,6 @@ fn snapshot_me(core: &SharedCore) -> Me {
 /// why ely.by skins never rendered ("check skins OK, game shows default").
 fn discovery_json(me: &Me) -> Vec<u8> {
     let base = format!("http://127.0.0.1:{}", me.port);
-    let ely = "https://authserver.ely.by/api/authlib-injector";
     let j = serde_json::json!({
         "environment": "prod",
         "product": "minecraft",
@@ -226,8 +278,10 @@ fn discovery_json(me: &Me) -> Vec<u8> {
             "session": { "endpoints": {
                 "getProfileById": { "uri": format!("{}/profile/{{profileId}}", base) },
                 "getByName": { "uri": format!("{}/profileByName/{{name}}", base) },
-                "verify": { "uri": format!("{}/authserver/hasJoined", ely) },
-                "join": { "uri": format!("{}/authserver/join", ely) }
+                // v5.1.6: join/hasJoined answered locally — offline ("pirate")
+                // players join invite-code worlds with no license check
+                "verify": { "uri": format!("{}/session/hasJoined", base) },
+                "join": { "uri": format!("{}/session/join", base) }
             }},
             "player": { "endpoints": {
                 "updatePresence": { "uri": format!("{}/presence", base) },
@@ -846,6 +900,20 @@ mod tests {
         let own = net.http_get(&format!("{}/minecraft/profile", b)).unwrap();
         let tex = b64get(&own);
         eprintln!("own textures: {}", tex["textures"]);
+        // 4a) v5.1.5b: the ATTRIBUTES response unlocks Multiplayer/Realms —
+        //     fetch_account_status reads the privileges pointers from THIS body
+        let attrs = net.http_get(&format!("{}/player/attributes", b)).unwrap();
+        let aj: serde_json::Value = serde_json::from_slice(&attrs).unwrap();
+        assert_eq!(aj.pointer("/privileges/multiplayerServer/enabled").and_then(|v| v.as_bool()),
+                   Some(true), "attributes must enable multiplayerServer");
+        assert_eq!(aj.pointer("/privileges/multiplayerRealms/enabled").and_then(|v| v.as_bool()),
+                   Some(true), "attributes must enable multiplayerRealms");
+        assert_eq!(aj.pointer("/friends/acceptInvites").and_then(|v| v.as_bool()), Some(true),
+                   "attributes must accept invites");
+        assert_eq!(aj.pointer("/banStatus/bannedScopes").map(|v| v.is_object()), Some(true),
+                   "banStatus.bannedScopes must be an object");
+        assert_eq!(aj.pointer("/profileActions").map(|v| v.is_array()), Some(true),
+                   "profileActions must be an array");
         // 4b) v5.1.5: the profile unlocks Multiplayer/Realms for the engine
         let oj: serde_json::Value = serde_json::from_slice(&own).unwrap();
         assert_eq!(oj.pointer("/privileges/multiplayerServer/enabled").and_then(|v| v.as_bool()),
@@ -862,7 +930,7 @@ mod tests {
                    "privileges property payload wrong");
 
         // 4c) v5.1.5: profiles.getManyByName (POST batch resolve)
-        let many = net.http_post_json(&format!("{}/profilesByName", b), r#"["lilpeepfan-","__no_such_user_xyz__"]"#).unwrap();
+        let many = net.http_post_json(&format!("{}/profilesByName", b), r"#[\"lilpeepfan-\",\"__no_such_user_xyz__\"]"#).unwrap();
         let ma: serde_json::Value = serde_json::from_slice(&many).unwrap();
         eprintln!("profilesByName: {}", ma);
         assert!(ma.as_array().map(|a| a.iter().any(|e| e.get("name").and_then(|v| v.as_str()) == Some("lilpeepfan-"))).unwrap_or(false),
