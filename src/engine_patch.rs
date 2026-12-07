@@ -21,6 +21,9 @@
 //   D2 mojang profile endpoint -> local launcher skin service
 //   D3 texture template https   -> local texture proxy (ely.by skins in game)
 //   D4 texture template http    -> local texture proxy
+//   E  realms host             -> local service (Realms screen opens with an
+//                                 empty list instead of hanging on the paid
+//                                 Microsoft endpoint)
 //
 // Every patch is same-size, idempotent and verified. If a pattern is not
 // found (engine updated), the patcher returns which steps failed and the
@@ -37,10 +40,11 @@ pub struct PatchReport {
     pub d2: bool,
     pub d3: bool,
     pub d4: bool,
+    pub e: bool,
 }
 
 impl PatchReport {
-    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.u4 && self.d1 && self.d2 && self.d3 && self.d4 }
+    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.u4 && self.d1 && self.d2 && self.d3 && self.d4 && self.e }
     pub fn failed(&self) -> String {
         let mut f = vec![];
         if !self.a { f.push("license"); }
@@ -52,6 +56,7 @@ impl PatchReport {
         if !self.d1 { f.push("skin-discovery"); }
         if !self.d2 { f.push("skin-profile"); }
         if !self.d3 || !self.d4 { f.push("skin-textures"); }
+        if !self.e { f.push("realms-host"); }
         f.join(", ")
     }
 }
@@ -430,7 +435,7 @@ pub fn current_embedded_port(d: &[u8]) -> Option<u16> {
 }
 
 /// Rewrite the embedded skin-service port in an ALREADY patched client.
-/// All five URL/template sites share the "127.0.0.1:<port>/" prefix; both the
+/// All URL/template sites share the "127.0.0.1:<port>/" prefix; both the
 /// old and the new port are 5-digit, so the rewrite is strictly same-size.
 /// Returns true when the binary now points at `port`.
 pub fn repoint_port(d: &mut [u8], port: u16) -> bool {
@@ -498,6 +503,24 @@ fn patch_textures(d: &mut [u8]) -> (bool, bool) {
     (d3, d4)
 }
 
+// ---------------------------------------------------------------- patch E (realms host)
+/// The Realms screen contacts pc.realms.minecraft.net — a paid Microsoft
+/// service this launcher can never reach. Patch the host to the local skin
+/// service (same-size rewrite, padding 'A'), which answers /worlds with an
+/// empty list and 204/{} for everything else: the Realms screen opens
+/// instantly with an empty world list instead of hanging on a dead endpoint.
+fn patch_e(d: &mut [u8], port: u16) -> bool {
+    const HOST: &[u8] = b"https://pc.realms.minecraft.net"; // 31
+    let local = format!("http://127.0.0.1:{}/realmsAA", port); // 31
+    let repl = local.as_bytes();
+    if repl.len() != HOST.len() { return false; }
+    let hits = find_all(d, HOST);
+    if hits.is_empty() { return true; } // already patched
+    if hits.len() != 1 { return false; }
+    replace_at(d, hits[0], repl);
+    true
+}
+
 /// The port written into the patched binary (skinsrv binds it first; the
 /// launch also passes the live port via HORIZON_API_DISCOVERY).
 pub fn patch_port() -> u16 { 26230 }
@@ -513,7 +536,8 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let u4 = patch_u4(data);
     let (d1, d2) = patch_skins(data, port);
     let (d3, d4) = patch_textures(data);
-    PatchReport { a, b, u1, u2, u3, u4, d1, d2, d3, d4 }
+    let e = patch_e(data, port);
+    PatchReport { a, b, u1, u2, u3, u4, d1, d2, d3, d4, e }
 }
 
 // ---------------------------------------------------------------- tests
@@ -521,10 +545,10 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
 mod tests {
     use super::*;
 
-    const LINUX_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/linux-client-vanilla";
-    const LINUX_EXPECTED: &str = "49e0f14c66d21bbf08e7665ce53c0a70b2ed810af9f0c51e5ca361d0860d929b";
-    const WIN_VANILLA: &str = "/home/z/my-project/work/patch-fixtures/win-client-vanilla.exe";
-    const WIN_EXPECTED: &str = "45b6a6dec2deff938408a66a452987c6e2ac705a8b4a5d6bf96f9fa24cdaebdd";
+    // gold hashes are produced by patching the exact vanilla nightly client
+    // with apply_all(.., patch_port()); update after an engine upgrade
+    const LINUX_EXPECTED: &str = "416719895d9d1960e41e37b973ee54f04994f66bf00fd7a03df9a974a5c8c1bc";
+    const WIN_EXPECTED: &str = "b4c984781f718cac29a1002a5f07b23ade66d375c71ac066089f1688b9c71375";
 
     fn run(path: &str, is_elf: bool, expected: &str) {
         let data = match std::fs::read(path) {
@@ -552,8 +576,8 @@ mod tests {
     }
 
     #[test]
-    fn linux_chain_matches_gold() { run(LINUX_VANILLA, true, LINUX_EXPECTED); }
+    fn linux_chain_matches_gold() { run("/tmp/l21-fixtures/linux-client-vanilla", true, LINUX_EXPECTED); }
 
     #[test]
-    fn windows_chain_matches_gold() { run(WIN_VANILLA, false, WIN_EXPECTED); }
+    fn windows_chain_matches_gold() { run("/tmp/l21-fixtures/win-client-vanilla.exe", false, WIN_EXPECTED); }
 }
