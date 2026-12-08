@@ -97,6 +97,8 @@ enum Action {
     SkinCheck,
     Reinstall,
     Probe,
+    Dice(CatalogKind),      // 🎲 dice — random item from the section (v5.1.8)
+    ClearDice(CatalogKind), // hide the dice banner
 }
 
 // ---------------------------------------------------------------- app
@@ -436,6 +438,7 @@ impl App {
                     if reset_page { pg.offset = 0; }
                     pg.request_id = 0;
                     pg.searched_once = false;
+                    pg.random_pick = None;
                     pg.results.clear();
                     pg.error.clear();
                 }
@@ -502,6 +505,8 @@ impl App {
                 }
             }
             Action::SkinCheck => run_job(self.core.clone(), self.net.clone(), self.echo, Job::SkinCheck),
+            Action::Dice(kind) => run_job(self.core.clone(), self.net.clone(), self.echo, Job::RandomPick(kind)),
+            Action::ClearDice(kind) => { if let Ok(mut c) = self.core.lock() { c.pages[kind.idx()].random_pick = None; } }
             Action::Reinstall => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Reinstall),
             Action::Probe => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Probe),
         }
@@ -783,10 +788,14 @@ impl App {
                 }
             }
             let search_now = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Search").clicked();
+                || ui.add(egui::Button::new(RichText::new("Search").strong())).clicked();
             if search_now {
                 actions.push(Action::Search { kind: kind.clone(), query: q.clone(),
                     sort: pg.sort.clone(), cats: pg.categories.clone(), reset_page: true });
+            }
+            // v5.1.8: 🎲 dice — a random item from this section, every tab
+            if ui.button("🎲").clicked() {
+                actions.push(Action::Dice(kind.clone()));
             }
             egui::ComboBox::from_id_salt(format!("sort-{}", kind.idx()))
                 .selected_text(match pg.sort.as_str() {
@@ -821,6 +830,31 @@ impl App {
 
         if pg.loading { ui.add(egui::Spinner::new()); }
         if !pg.error.is_empty() { ui.label(RichText::new(pg.error.clone()).color(COL_ERR)); }
+
+        // v5.1.8: 🎲 dice banner — the random pick of this section
+        if let Some(pick) = &pg.random_pick {
+            egui::Frame::default().fill(COL_ACCENT_DARK).inner_margin(8.0_f32)
+                .outer_margin(egui::Margin::symmetric(0, 4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("🎲").size(22.0_f32));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&pick.title).strong().size(17.0_f32));
+                        if !pick.author.is_empty() {
+                            ui.label(RichText::new(format!("by {} · {} downloads", pick.author,
+                                crate::util::fmt_downloads(pick.downloads))).small());
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Install").strong())).clicked() {
+                            actions.push(Action::Install { kind: kind.clone(), item: pick.clone() });
+                        }
+                        if ui.small_button("Hide").clicked() {
+                            actions.push(Action::ClearDice(kind.clone()));
+                        }
+                    });
+                });
+            });
+        }
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for it in &pg.results {
