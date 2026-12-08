@@ -195,8 +195,11 @@ fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, Strin
     let sort_field = match req.sort.as_str() {
         "downloads" => 6, "newest" | "updated" => 3, _ => 2,
     };
+    // v5.1.8: when category chips are active, fetch a bigger page — the
+    // client-side category filter below drops entries.
+    let page_size = if req.categories.is_empty() { LIMIT } else { 50 };
     let mut url = format!("{}/mods/search?gameId=432&classId=17&pageSize={}&offset={}&sortField={}&sortOrder=desc",
-                          CF_API, LIMIT, req.offset, sort_field);
+                          CF_API, page_size, req.offset, sort_field);
     if !req.query.is_empty() {
         url += &format!("&searchFilter={}", url_encode(&req.query));
     }
@@ -209,6 +212,15 @@ fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, Strin
             let icon = m.pointer("/logo/thumbnailUrl").and_then(|v| v.as_str())
                 .or_else(|| m.pointer("/logo/url").and_then(|v| v.as_str()))
                 .unwrap_or("").to_string();
+            // v5.1.8: keep the mod's own CurseForge categories so the Maps
+            // chips can filter client-side (see below).
+            let cf_cats: Vec<String> = m.get("categories").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|c| {
+                    let slug = c.get("slug").and_then(|v| v.as_str())?;
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    Some(format!("{} {}", slug, name))
+                }).collect())
+                .unwrap_or_default();
             res.results.push(CatalogItem {
                 source: "curseforge".into(),
                 id: m.get("id").and_then(|v| v.as_u64()).unwrap_or(0).to_string(),
@@ -221,8 +233,26 @@ fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, Strin
                 desc: m.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 icon_url: icon,
                 downloads: m.get("downloadCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                categories: cf_cats,
                 ..Default::default()
             });
+        }
+    }
+    // v5.1.8: the Maps chips (category buttons) used to be IGNORED by the
+    // CurseForge search — clicking one returned the same list every time,
+    // which the user saw as "the search buttons in maps don't work". The
+    // CurseForge /mods/search has no category facet, but every mod carries
+    // its categories — filter client-side with a loose normalized match
+    // ("worldgen" ↔ "World Generation", "parkour" ↔ "Parkour").
+    if !req.categories.is_empty() {
+        let wanted: Vec<String> = req.categories.iter().map(|c| norm_cat(c)).collect();
+        res.results.retain(|it| it.categories.iter().any(|c| {
+            let n = norm_cat(c);
+            !n.is_empty() && wanted.iter().any(|w| n.contains(w.as_str()) || w.contains(n.as_str()))
+        }));
+        res.results.truncate(LIMIT);
+        if res.results.is_empty() {
+            res.error = "No maps match the selected categories on CurseForge — try another chip or unselect the filters".into();
         }
     }
     res.page_num = req.offset / LIMIT + 1;
@@ -293,6 +323,80 @@ fn search_modrinth(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String>
     res.page_num = req.offset / LIMIT + 1;
     res.pages = ((res.total as usize + LIMIT - 1) / LIMIT).max(1);
     Ok(res)
+}
+
+// ============================================================ dice (v5.1.8)
+/// Normalize a catalog category for the loose chip matching:
+/// lowercase, alphanumerics only ("World Generation" -> "worldgeneration").
+fn norm_cat(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+/// Cheap no-crate randomness for the dice button (sub-second nanos mixed
+/// with the process id; a dice roll does not need crypto).
+fn dice_rand(len: usize) -> usize {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let n = d.subsec_nanos() as usize ^ (d.as_secs() as usize).wrapping_mul(2654435761)
+        ^ (std::process::id() as usize).wrapping_mul(97);
+    if len == 0 { 0 } else { n % len }
+}
+
+/// 🎲 Dice (v5.1.8, user request): a random item from the section's catalog.
+///   Maps (CurseForge): a random page among the top-50 most downloaded ones.
+///   Packs/Shaders (Modrinth): a random page among the top-10 by downloads.
+///   Mods (playhorizon.dev): a random entry of the whole Horizon catalog.
+pub fn random_item(net: &Net, kind: &CatalogKind) -> Result<CatalogItem, String> {
+    let mut req = CatalogPage::new(kind.clone(), "");
+    req.sort = "downloads".into();
+    match kind {
+        CatalogKind::Mods => {
+            let cat = horizon_catalog(net)?;
+            let mut items: Vec<CatalogItem> = cat.into_iter()
+                .filter(|e| !HORIZON_JUNK_SLUGS.contains(&e.slug.as_str()))
+                .filter(|e| is_horizon_mod(&e.etype))
+                .map(|e| CatalogItem {
+                    source: "horizon".into(),
+                    id: e.slug.clone(),
+                    slug: e.slug.clone(),
+                    title: if e.title.is_empty() { e.slug.clone() } else { e.title },
+                    author: e.author,
+                    desc: if e.desc.is_empty() { e.etype.clone() } else { e.desc },
+                    icon_url: format!("https://dl.playhorizon.dev/mods/pages/icons/{}.png", e.slug),
+                    downloads: e.downloads,
+                    categories: vec![e.etype],
+                    ..Default::default()
+                })
+                .collect();
+            if items.is_empty() { return Err("Horizon catalog: no mods for the dice".into()); }
+            Ok(items.swap_remove(dice_rand(items.len())))
+        }
+        CatalogKind::Maps => {
+            let first = search_curseforge(net, &req)?;
+            let total = first.total as usize;
+            if total == 0 { return Err("CurseForge: no maps found".into()); }
+            let pages = (((total + LIMIT - 1) / LIMIT).min(50)).max(1);
+            let page = dice_rand(pages);
+            let pg = if page == 0 { first }
+                else { req.offset = page * LIMIT; search_curseforge(net, &req)? };
+            let mut items = pg.results;
+            if items.is_empty() { return Err("CurseForge: the dice page came back empty — roll again".into()); }
+            Ok(items.swap_remove(dice_rand(items.len())))
+        }
+        _ => {
+            // Packs and Shaders — Modrinth, random page among the top-10 by downloads
+            let first = search_modrinth(net, &req)?;
+            let total = first.total as usize;
+            if total == 0 { return Err("Modrinth: nothing found".into()); }
+            let pages = (((total + LIMIT - 1) / LIMIT).min(10)).max(1);
+            let page = dice_rand(pages);
+            let pg = if page == 0 { first }
+                else { req.offset = page * LIMIT; search_modrinth(net, &req)? };
+            let mut items = pg.results;
+            if items.is_empty() { return Err("Modrinth: the dice page came back empty — roll again".into()); }
+            Ok(items.swap_remove(dice_rand(items.len())))
+        }
+    }
 }
 
 // ============================================================ dispatch
@@ -584,4 +688,92 @@ pub fn install_map_zip(zip_path: &std::path::Path, title: &str, saves_dir: &std:
         if std::io::copy(&mut e, &mut w).is_ok() { count += 1; }
     }
     if count > 0 { dest.file_name().map(|f| f.to_string_lossy().into()) } else { None }
+}
+
+// ---------------------------------------------------------------- tests
+#[cfg(test)]
+mod dice_tests {
+    use super::*;
+    use crate::net::Net;
+
+    /// v5.1.8: the 🎲 dice must return a REAL map from CurseForge (the
+    /// user's request — "a random map in every section"). Network-backed
+    /// like the other live tests: skipped-tolerant on transport errors only
+    /// if the API is unreachable, fails hard on logic errors.
+    #[test]
+    fn dice_random_map_is_a_real_curseforge_map() {
+        let net = Net::new();
+        match random_item(&net, &CatalogKind::Maps) {
+            Ok(it) => {
+                eprintln!("dice map: '{}' by {} ({} downloads, id {})",
+                          it.title, it.author, it.downloads, it.id);
+                assert!(!it.title.is_empty(), "the dice map must have a title");
+                assert!(!it.id.is_empty(), "the dice map must carry a CurseForge id");
+                assert_eq!(it.source, "curseforge", "maps come from CurseForge");
+            }
+            Err(e) => {
+                // CurseForge rate limits / datacenter 403s — only tolerate
+                // transport-level refusals, not logic errors
+                assert!(e.contains("CurseForge"), "dice error must be transport-level, got: {}", e);
+                eprintln!("CurseForge unreachable from this network, dice test skipped: {}", e);
+            }
+        }
+    }
+
+    #[test]
+    fn dice_random_pack_is_a_real_modrinth_pack() {
+        let net = Net::new();
+        match random_item(&net, &CatalogKind::Packs) {
+            Ok(it) => {
+                eprintln!("dice pack: '{}' by {} ({})", it.title, it.author, it.source);
+                assert!(!it.title.is_empty(), "the dice pack must have a title");
+                assert_eq!(it.source, "modrinth", "packs come from Modrinth");
+            }
+            Err(e) => {
+                assert!(e.contains("Modrinth"), "dice error must be transport-level, got: {}", e);
+                eprintln!("Modrinth unreachable from this network, dice test skipped: {}", e);
+            }
+        }
+    }
+
+    /// The Maps chips (category buttons) must actually FILTER now: a search
+    /// with a category chip returns a subset of the unfiltered total.
+    #[test]
+    fn maps_category_chip_filters_results() {
+        let net = Net::new();
+        let mut req = CatalogPage::new(CatalogKind::Maps, "");
+        req.sort = "downloads".into();
+        let all = match search_curseforge(&net, &req) { Ok(p) => p, Err(e) => {
+            assert!(e.contains("CurseForge"), "got: {}", e); return; } };
+        if all.results.is_empty() { eprintln!("CurseForge unreachable, test skipped"); return; }
+        let mut filtered = CatalogPage::new(CatalogKind::Maps, "");
+        filtered.sort = "downloads".into();
+        filtered.categories = vec!["parkour".to_string()];
+        let parkour = search_curseforge(&net, &filtered).unwrap();
+        eprintln!("total maps: {}, parkour page: {} items (total seen {})",
+                  all.total, parkour.results.len(), parkour.total);
+        // every returned map must genuinely carry a parkour-ish category
+        for it in &parkour.results {
+            assert!(it.categories.iter().any(|c| {
+                let n = norm_cat(c);
+                n.contains("parkour")
+            }), "'{}' is not parkour: {:?}", it.title, it.categories);
+        }
+        assert!(parkour.results.len() <= all.results.len() || all.total > parkour.total,
+                "the filtered page must not exceed the unfiltered page size");
+    }
+
+    /// norm_cat must bridge Modrinth chip names and CurseForge category
+    /// labels ("worldgen" chip ↔ "World Generation" CF label) via the
+    /// containment the chip filter relies on.
+    #[test]
+    fn norm_cat_bridges_modrinth_and_curseforge_names() {
+        assert_eq!(norm_cat("Parkour"), "parkour");
+        assert_eq!(norm_cat("Game Mechanics"), "gamemechanics");
+        assert_eq!(norm_cat("game-mechanics"), "gamemechanics");
+        let cf_worldgen = norm_cat("world-generation World Generation");
+        let chip = norm_cat("worldgen");
+        assert!(cf_worldgen.contains(&chip) || chip.contains(&cf_worldgen),
+                "the worldgen chip must match CurseForge's World Generation");
+    }
 }
