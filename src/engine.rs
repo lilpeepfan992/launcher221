@@ -410,7 +410,7 @@ const SIG: &[(&[&str], Reason)] = &[
        "not authenticated", "unauthorized"],
      ("the session was rejected (authentication)",
       "игра отклонила сессию (авторизация)",
-      "press Switch account and заново войди в аккаунт, потом запусти игру — подсказка выше на русском",
+      "press Switch account and sign in again, then start the game",
       "нажми Switch account и заново войди в аккаунт, потом запусти игру")),
     (&["no such file", "file not found", "missing resource", "failed to load", "corrupted"],
      ("missing or corrupted game files",
