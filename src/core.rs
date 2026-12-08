@@ -75,13 +75,16 @@ pub struct CatalogPage {
     pub error: String,
     pub request_id: u64,
     pub searched_once: bool,
+    // v5.1.8: the 🎲 dice pick — shown in a banner above the results until
+    // the user installs it, hides it or runs a new search
+    pub random_pick: Option<CatalogItem>,
 }
 impl CatalogPage {
     pub fn new(kind: CatalogKind, title: &str) -> Self {
         CatalogPage { kind, title: title.into(), query: String::new(),
             sort: "relevance".into(), categories: vec![], results: vec![], total: 0, offset: 0,
             page_num: 1, pages: 1, loading: false, error: String::new(),
-            request_id: 0, searched_once: false }
+            request_id: 0, searched_once: false, random_pick: None }
     }
 }
 
@@ -282,6 +285,7 @@ pub fn run_job(core: SharedCore, net: crate::net::Net, echo: bool, job: Job) {
             Job::RefreshSkin => job_refresh_skin(&core, &net),
             Job::SkinCheck => job_skin_check(&core, &net),
             Job::ApplySkin { mode, value } => job_apply_skin(&core, &net, mode, &value),
+            Job::RandomPick(kind) => job_random_pick(&core, &net, kind),
         }
     });
 }
@@ -299,6 +303,7 @@ pub enum Job {
     RefreshSkin,
     SkinCheck,
     ApplySkin { mode: u8, value: String }, // 0=url, 1=file path, 2=ely.by nickname
+    RandomPick(CatalogKind), // 🎲 dice — random item from the section (v5.1.8)
 }
 
 // ---------------------------------------------------------------- probe
@@ -555,6 +560,44 @@ fn job_apply_skin(core: &SharedCore, net: &crate::net::Net, mode: u8, value: &st
         say(core, &format!("Skin applied {} — it activates on the next game launch", note));
         let mut c = core.lock().unwrap();
         c.refresh_skin();
+    }
+}
+
+// ---------------------------------------------------------------- 🎲 dice
+/// v5.1.8: the dice button — one random item from the section, shown in a
+/// banner at the top of the results with its own Install button.
+fn job_random_pick(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind) {
+    {
+        let c = core.lock().unwrap();
+        if c.pages[kind.idx()].loading { return; } // a search is running
+    }
+    {
+        let mut c = core.lock().unwrap();
+        let pg = &mut c.pages[kind.idx()];
+        pg.loading = true; pg.error.clear();
+    }
+    let res = crate::catalog::random_item(net, &kind);
+    let label = match kind {
+        CatalogKind::Packs => "resource pack", CatalogKind::Maps => "map",
+        CatalogKind::Mods => "mod", CatalogKind::Shaders => "shader pack",
+    };
+    match res {
+        Ok(item) => {
+            let title = item.title.clone();
+            {
+                let mut c = core.lock().unwrap();
+                let pg = &mut c.pages[kind.idx()];
+                pg.loading = false;
+                pg.random_pick = Some(item);
+            }
+            say(core, &format!("🎲 Random {}: '{}'", label, title));
+        }
+        Err(e) => {
+            let mut c = core.lock().unwrap();
+            let pg = &mut c.pages[kind.idx()];
+            pg.loading = false;
+            pg.error = e;
+        }
     }
 }
 
