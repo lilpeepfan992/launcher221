@@ -17,6 +17,10 @@ mod net;
 mod paths;
 mod session;
 mod skinsrv;
+
+#[cfg(test)]
+mod skin_live_test; // live ely.by skin regression (lilpeepfan-, pink hair)
+
 mod ui;
 mod ui_icons;
 mod util;
