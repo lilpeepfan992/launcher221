@@ -221,7 +221,12 @@ fn repoint_client_port(core: &SharedCore, data: &mut Vec<u8>) -> bool {
 
 pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     let (client_bin, game_dir, logs_dir) = {
-        let c = core.lock().unwrap();
+        let mut c = core.lock().unwrap();
+        // fresh launch: forget the previous exit/crash state
+        c.game_exit.clear();
+        c.game_crashed = false;
+        c.crash_report = None;
+        c.crash_tail.clear();
         (c.paths.client_bin.clone(), c.paths.game_dir.clone(), c.paths.logs_dir.clone())
     };
     mkdir_p(&logs_dir);
@@ -308,16 +313,30 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
             let mut c = core.lock().unwrap();
             c.game_child = None;
             c.game_running = false;
-            let msg = if killed { "Game stopped.".into() }
-                else { format!("Game exited (code {}). Log: {}", code, logp.display()) };
-            c.game_exit = msg.clone();
-            c.say(&msg);
-            if (code == 1 || code == 101) && !killed {
-                if let Some(log) = read_text(&logp) {
-                    for line in log.lines().rev() {
-                        if line.contains("crash report saved to") { c.say(line); break; }
-                    }
-                }
+            if killed {
+                c.game_exit = "Game stopped.".into();
+                c.game_crashed = false;
+                c.crash_report = None;
+                c.crash_tail.clear();
+                c.say("Game stopped.");
+            } else if code == 0 {
+                let msg = format!("Game exited (code 0). Log: {}", logp.display());
+                c.game_exit = msg.clone();
+                c.game_crashed = false;
+                c.crash_report = None;
+                c.crash_tail.clear();
+                c.say(&msg);
+            } else {
+                // v5.1.8: the game crashed — explain WHY instead of a bare code.
+                // The reason (EN + RU) comes from the engine stderr tail
+                // (logs/client.log) and the exit code, so the Play page answers
+                // "почему крашит?" with a named cause and a fix hint.
+                let diag = diagnose_exit(code, &logp);
+                c.game_exit = diag.msg.clone();
+                c.game_crashed = true;
+                c.crash_report = diag.report.clone();
+                c.crash_tail = diag.tail.clone();
+                for line in diag.msg.lines() { c.say(line); }
             }
             let clean = code == 0 || killed;
             drop(c);
@@ -347,4 +366,217 @@ fn mark_clean_shutdown(core: &SharedCore) {
         .replace("startedCleanly=false", "startedCleanly=true")
         .replace("startedCleanly false", "startedCleanly true");
     if out != text { let _ = std::fs::write(&p, out); }
+}
+
+// ---------------------------------------------------------------- crash diagnosis (v5.1.8)
+/// Why did the game exit with an error? Horizon is a Rust/wgpu engine, so a
+/// crash is either a Rust panic (exit 101), a wgpu graphics failure (adapter /
+/// surface), an OOM kill, an auth rejection or corrupted resources. The engine
+/// prints all of that to stderr, which the launcher keeps in logs/client.log.
+/// diagnose_exit turns that stderr tail + the exit code into a short human
+/// reason (EN + RU) with a fix hint — the Play page shows it instead of a bare
+/// "Game exited (code N)".
+pub struct CrashDiag {
+    pub msg: String,             // multi-line message for the Play page / log
+    pub report: Option<PathBuf>, // engine crash report file if the log names one
+    pub tail: Vec<String>,       // last engine log lines (for "Copy crash info")
+}
+
+type Reason = (&'static str, &'static str, &'static str, &'static str); // en, ru, fix_en, fix_ru
+
+/// Known error signatures, checked on the log tail FROM THE END (the last
+/// error is the real one) with the most specific causes first. A panic line
+/// mentioning "No suitable adapter" therefore reports the graphics cause,
+/// not the generic panic.
+const SIG: &[(&[&str], Reason)] = &[
+    (&["profile key pair", "player/certificates", "publickeys"],
+     ("the engine could not fetch the profile key pair (local key service did not answer)",
+      "игра не получила профильный ключ — локальный сервис ключей не ответил",
+      "run the NEW launcher21 build (v5.1.7+): the old one does not serve /publickeys",
+      "запусти свежую сборку launcher21 (v5.1.7+): в старой нет сервиса ключей")),
+    (&["no suitable adapter", "unable to find a gpu", "no adapter", "adapter was not found",
+       "failed to create surface", "failed to initialize graphics", "failed to init wgpu",
+       "device lost", "out of video memory", "invalidated device"],
+     ("graphics initialization failed (wgpu) — video driver / GPU problem",
+      "не запустилась графика (wgpu) — проблема с видеодрайвером или видеокартой",
+      "update the GPU driver; Vulkan or DX12 support is required (old laptops, VMs and remote desktops often lack it); try a smaller window",
+      "обнови драйвер видеокарты; нужен Vulkan или DX12 (на старых ноутбуках, в виртуалках и по RDP его часто нет); попробуй уменьшить окно")),
+    (&["out of memory", "outofmemory", "allocation error", "bad_alloc"],
+     ("the game ran out of memory",
+      "игре не хватило памяти",
+      "close other programs, lower the window resolution; make sure antivirus is not killing the game",
+      "закрой другие программы, уменьши разрешение окна; проверь, что антивирус не убивает игру")),
+    (&["failed to verify username", "has_joined", "invalid session", "session expired",
+       "not authenticated", "unauthorized"],
+     ("the session was rejected (authentication)",
+      "игра отклонила сессию (авторизация)",
+      "press Switch account and заново войди в аккаунт, потом запусти игру — подсказка выше на русском",
+      "нажми Switch account и заново войди в аккаунт, потом запусти игру")),
+    (&["no such file", "file not found", "missing resource", "failed to load", "corrupted"],
+     ("missing or corrupted game files",
+      "отсутствуют или повреждены файлы игры",
+      "press Re-download in the launcher to re-fetch the game files",
+      "нажми Re-download в лаунчере — он перекачает файлы игры")),
+    (&["panicked at"],
+     ("engine panic (program error)",
+      "паника движка (ошибка программы)",
+      "press Copy crash info and send the log — the panic line shows the exact spot",
+      "нажми Copy crash info и пришли лог — по строке паники видно, где именно сломался движок")),
+];
+
+/// Fallback for an empty/unrecognizable log: the exit code narrows it down.
+/// On Unix a signal death has no exit code and arrives as -1 here (the launch
+/// wait loop maps `ExitStatus::code() == None` to -1).
+fn code_reason(code: i32) -> Reason {
+    let u = code as u32;
+    match code {
+        -1 => ("killed by a signal (GPU driver crash, OOM-killer or antivirus)",
+               "процесс убит сигналом (краш драйвера, OOM-killer или антивирус)",
+               "check free RAM and antivirus exclusions; if it repeats, send the log",
+               "проверь свободную память и исключения антивируса; если повторится — пришли лог"),
+        1 => ("startup error — resources or launch arguments",
+              "ошибка запуска — ресурсы или аргументы запуска",
+              "press Re-download; if it repeats, send the log",
+              "нажми Re-download; если повторится — пришли лог"),
+        101 => ("engine panic (Rust exit code 101)",
+                "паника движка (код выхода 101)",
+                "press Copy crash info and send the log — the panic text shows the exact spot",
+                "нажми Copy crash info и пришли лог — по строке паники видно точное место"),
+        _ if u == 0xC0000005 => ("access violation — usually the GPU driver or antivirus",
+               "нарушение доступа памяти — обычно драйвер видеокарты или антивирус",
+               "update the GPU driver and add the game folder to antivirus exclusions",
+               "обнови драйвер видеокарты и добавь папку игры в исключения антивируса"),
+        _ if u == 0xC0000409 => ("stack buffer overrun — native crash (driver or antivirus)",
+               "переполнение стека — нативный краш (драйвер или антивирус)",
+               "update the GPU driver and add the game folder to antivirus exclusions",
+               "обнови драйвер видеокарты и добавь папку игры в исключения антивируса"),
+        _ if u == 0xC000013A => ("interrupted by the user (Ctrl+C or PC shutdown)",
+               "прервано пользователем (Ctrl+C или выключение ПК)",
+               "just start the game again", "просто запусти игру снова"),
+        _ => ("error exit", "ошибка",
+              "press Copy crash info and send the log to get the exact reason",
+              "нажми Copy crash info и пришли лог — скажу точную причину"),
+    }
+}
+
+fn diagnose_log(tail: &[String], code: i32) -> Reason {
+    for line in tail.iter().rev() {
+        let ll = line.to_lowercase();
+        for (needles, reason) in SIG {
+            if needles.iter().any(|n| ll.contains(n)) { return *reason; }
+        }
+    }
+    code_reason(code)
+}
+
+/// last `max_bytes` of the log as lines (the file can grow large, read the tail only)
+fn log_tail_lines(logp: &Path, max_bytes: u64) -> Vec<String> {
+    let Ok(mut f) = std::fs::File::open(logp) else { return vec![] };
+    use std::io::{Read, Seek, SeekFrom};
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() { return vec![]; }
+    let mut raw = Vec::new();
+    let _ = f.read_to_end(&mut raw);
+    String::from_utf8_lossy(&raw).lines().map(|s| s.to_string()).collect()
+}
+
+pub fn diagnose_exit(code: i32, logp: &Path) -> CrashDiag {
+    let tail = log_tail_lines(logp, 64 * 1024);
+    // engine crash report mentioned in the log? ("crash report saved to <path>")
+    let mut report: Option<PathBuf> = None;
+    for line in tail.iter().rev() {
+        if let Some(pos) = line.find("crash report saved to") {
+            let p = line[pos + 21..].trim().trim_matches('"').to_string();
+            if !p.is_empty() { report = Some(PathBuf::from(p)); }
+            break;
+        }
+    }
+    if code == 0 {
+        return CrashDiag {
+            msg: format!("Game exited (code 0). Log: {}", logp.display()),
+            report: None, tail,
+        };
+    }
+    let (ren, rru, fen, fru) = diagnose_log(&tail, code);
+    let mut msg = format!(
+        "Game crashed (exit code {}).\nReason: {}\nПричина: {}\nFix: {}\nЧто делать: {}",
+        code, ren, rru, fen, fru);
+    // attach the panic line itself — it names the exact engine spot
+    if let Some(pl) = tail.iter().rev().find(|l| l.contains("panicked at")) {
+        let short: String = if pl.chars().count() > 240 {
+            let mut s: String = pl.chars().take(240).collect();
+            s.push_str("...");
+            s
+        } else { pl.clone() };
+        msg.push_str(&format!("\nPanic line: {}", short));
+    }
+    if let Some(rp) = &report { msg.push_str(&format!("\nCrash report: {}", rp.display())); }
+    msg.push_str(&format!("\nLog: {}", logp.display()));
+    CrashDiag { msg, report, tail }
+}
+
+#[cfg(test)]
+mod crash_diag_tests {
+    use super::*;
+
+    fn write_log(text: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("l21_diag_{}_{}.log",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn clean_exit_is_not_a_crash() {
+        let d = diagnose_exit(0, Path::new("/definitely/not/here.log"));
+        assert!(!d.msg.contains("Reason"), "msg: {}", d.msg);
+        assert!(d.msg.contains("code 0"));
+    }
+
+    #[test]
+    fn missing_log_falls_back_to_exit_code() {
+        let d = diagnose_exit(101, Path::new("/definitely/not/here.log"));
+        assert!(d.msg.contains("101"), "msg: {}", d.msg);
+        assert!(d.msg.contains("panic") || d.msg.contains("Panic"), "msg: {}", d.msg);
+        let d = diagnose_exit(-1073741819, Path::new("/definitely/not/here.log")); // 0xC0000005
+        assert!(d.msg.contains("driver") || d.msg.contains("Driver"), "msg: {}", d.msg);
+        let d = diagnose_exit(-1, Path::new("/definitely/not/here.log")); // unix signal
+        assert!(d.msg.contains("signal"), "msg: {}", d.msg);
+    }
+
+    #[test]
+    fn gpu_failure_beats_generic_panic() {
+        let p = write_log("starting render\nthread 'main' panicked at render.rs:7:5:\nNo suitable adapter found\n");
+        let d = diagnose_exit(101, &p);
+        assert!(d.msg.contains("graphics") || d.msg.contains("driver"), "msg: {}", d.msg);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn panic_with_missing_files_reports_files() {
+        let p = write_log("thread 'main' panicked at assets.rs:10:5:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }\nnote: run with `RUST_BACKTRACE=1`\n");
+        let d = diagnose_exit(101, &p);
+        assert!(d.msg.contains("files"), "msg: {}", d.msg);
+        assert!(d.tail.iter().any(|l| l.contains("panicked at")));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn old_build_key_pair_signature() {
+        let p = write_log("live features ready\nthread 'main' panicked at net.rs:88:9:\nFailed to retrieve profile key pair: 404\n");
+        let d = diagnose_exit(101, &p);
+        assert!(d.msg.contains("key pair") || d.msg.contains("v5.1.7"), "msg: {}", d.msg);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn crash_report_path_is_extracted() {
+        let p = write_log("fatal error\ncrash report saved to /tmp/crash-2026-12-08.txt\n");
+        let d = diagnose_exit(1, &p);
+        assert_eq!(d.report, Some(PathBuf::from("/tmp/crash-2026-12-08.txt")));
+        assert!(d.msg.contains("crash-2026-12-08.txt"), "msg: {}", d.msg);
+        let _ = std::fs::remove_file(&p);
+    }
 }
