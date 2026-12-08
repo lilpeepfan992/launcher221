@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.1.5";
+pub const LAUNCHER_VERSION: &str = "5.1.8";
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
@@ -119,6 +119,11 @@ pub struct Core {
     // catalogs
     pub pages: [CatalogPage; 4],
     pub echo_stdout: bool,
+    // v5.1.8 crash diagnosis: was the last exit a crash, where is the engine
+    // crash report (if the log names one), what did the engine log say
+    pub game_crashed: bool,
+    pub crash_report: Option<std::path::PathBuf>,
+    pub crash_tail: Vec<String>,
 }
 
 impl Core {
@@ -140,6 +145,7 @@ impl Core {
             progress: None, busy: false,
             log: VecDeque::new(),
             horizon_build: String::new(), mc_build: String::new(),
+            game_crashed: false, crash_report: None, crash_tail: Vec::new(),
             asset_index_id: String::new(),
             game_child: None, game_exit: String::new(), game_running: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
