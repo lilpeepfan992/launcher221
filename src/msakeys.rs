@@ -1,5 +1,4 @@
 // msakeys.rs — local stand-in for the Minecraft Services profile keys.
-//
 // Why this exists (v5.1.7, the "game crashes" fix): the Horizon engine asks
 // the discovery endpoints for the MSA public keys and for the player's
 // profile key pair (the 1.19+ signed-chat certificate). With an ely.by or
@@ -8,26 +7,33 @@
 //     Failed to request Minecraft Services public key
 //     Failed to retrieve profile key pair: Other("Status: 404")
 // right before "live features" and crash (the engine unwraps the key-pair
-// fetch late in startup). v5.1.6 answered both endpoints with 404 on
-// purpose — the crash stayed.
+// fetch late in startup).
 //
-// The fix: return REAL, well-formed responses:
-//   GET  /publickeys              -> the services-public-keys document
-//                                    (same schema as the real endpoint:
-//                                    profilePropertyKeys /
-//                                    playerCertificateKeys /
-//                                    authenticationKeys, raw SPKI base64)
-//   POST /player/certificates     -> a full profile key pair
-//   GET  /privacy/profile/keys    -> (both wire shapes, same body)
-// The key pair is a fixed RSA-4096 key shipped with the launcher. The V2
-// profile-key signature is RSASSA-PSS(SHA256) over uuid||expiresAt exactly
-// like Mojang's, and /publickeys serves the SAME key, so a client that
-// verifies the signature against the fetched services key gets a
-// self-consistent chain. Chat becomes signed with the launcher's key; no
-// Microsoft server is contacted.
+// v5.1.8 — the real fix for the SECOND report, the engine logging
+//     Failed to retrieve profile key pair: Other("Malformed profile key pair response")
+// v5.1.7 answered 200 with the FLAT POST /player/certificates shape (keys at
+// the top level, refreshedAt), but the engine's parser — ground truth from
+// the Horizon source, horizon_client_render::auth::parse_certificates —
+// reads a NESTED document and bails on the first missed pointer:
+//     /keyPair/privateKey       PEM private key (PKCS#8 or bare PKCS#1)
+//     /keyPair/publicKey        PEM X.509 SPKI
+//     /publicKeySignatureV2     base64 signature
+//     /expiresAt                ISO-8601 ...Z
+//     /refreshedAfter           ISO-8601 ...Z      (NOT refreshedAt!)
+// /keyPair/* and /refreshedAfter were missing, so every fetch answered
+// Malformed profile key pair response again. The body below carries BOTH
+// shapes (nested + flat) and all three time fields, so every engine fork
+// parses it and the signed-chat key chain works.
 //
-// The key is a launcher asset, not a secret: it only signs chat-texture-free
-// key pairs for locally emulated accounts.
+// The V2 signature now also matches what the engine actually verifies
+// (secure_chat::ProfileKey::signed_by: SHA1withRSA over
+// profile-uuid || expiresAt-millis || SPKI-DER), and /publickeys serves the
+// SAME key, so a Horizon host that checks a joining player's key against its
+// services keys accepts ours. ring 0.17 cannot sign with SHA-1, so signing
+// moved to the `rsa` crate: PKCS#1 v1.5 over SHA-1 — exactly SHA1withRSA.
+//
+// The key is a launcher asset, not a secret: it only signs chat key pairs
+// for locally emulated accounts.
 
 // PKCS#8 private key DER, base64 (RSA-4096)
 pub const PRIV_PKCS8_B64: &str = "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";
@@ -107,6 +113,13 @@ pub fn refreshed_at_iso() -> String {
     let (s, n) = now_unix();
     iso_from_unix(s, n)
 }
+/// Engine refresh point (refreshedAfter): half a day out. The engine refetches
+/// on a join once refreshedAfter has passed, so keep it comfortably inside the
+/// 36-hour expiry but not "now" (which would refetch on every join).
+pub fn refreshed_after_iso() -> String {
+    let (s, n) = now_unix();
+    iso_from_unix(s + 24 * 3600, n)
+}
 pub fn expires_millis() -> u64 {
     let (s, _) = now_unix();
     (s + 36 * 3600) as u64 * 1000
@@ -128,31 +141,37 @@ fn uuid_bytes(uuid: &str) -> [u8; 16] {
     out
 }
 
-/// RSASSA-PSS(SHA256, salt 32) over uuid || expiresAt-millis — the V2 shape.
-fn sign_v2(uuid: &str) -> Option<Vec<u8>> {
-    use ring::signature::{RsaKeyPair, RSA_PSS_SHA256};
-    use ring::rand::SystemRandom;
-    let kp = RsaKeyPair::from_pkcs8(&priv_pkcs8_der()).ok()?;
-    let mut msg = Vec::with_capacity(24);
-    msg.extend_from_slice(&uuid_bytes(uuid));
-    msg.extend_from_slice(&expires_millis().to_be_bytes());
-    let mut sig = vec![0u8; kp.public().modulus_len()];
-    kp.sign(&RSA_PSS_SHA256, &SystemRandom::new(), &msg, &mut sig).ok()?;
-    Some(sig)
+/// SHA1withRSA (PKCS#1 v1.5 over the SHA-1 digest) — the signature form the
+/// Horizon engine and vanilla both verify. ring 0.17 has no SHA-1 signer, so
+/// this uses the `rsa` crate.
+fn sha1_with_rsa(message: &[u8]) -> Option<Vec<u8>> {
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::signature::{Signer, SignatureEncoding};
+    let key = rsa::RsaPrivateKey::from_pkcs8_der(&priv_pkcs8_der()).ok()?;
+    let sk = SigningKey::<sha1::Sha1>::new(key);
+    Some(sk.sign(message).to_vec())
 }
 
-/// Legacy V1: PKCS#1 v1.5 over the SPKI DER. Kept so the field is present
-/// (some wire parsers require it); this ring build has no SHA-1 signer, so
-/// the legacy value uses SHA-256 — a strict V1/SHA-1 verifier would reject it
-/// and fall back to unsigned chat exactly as with an empty field. V2 is the
-/// modern check and is fully self-consistent.
+/// The V2 signature payload the engine verifies
+/// (secure_chat::ProfileKey::signed_payload): uuid || expiresAt-millis || key.
+pub fn v2_signed_payload(uuid: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(24 + pub_spki_der().len());
+    msg.extend_from_slice(&uuid_bytes(uuid));
+    msg.extend_from_slice(&expires_millis().to_be_bytes());
+    msg.extend_from_slice(&pub_spki_der());
+    msg
+}
+
+/// V2: SHA1withRSA over uuid || expiresAt-millis || SPKI-DER.
+fn sign_v2(uuid: &str) -> Option<Vec<u8>> {
+    sha1_with_rsa(&v2_signed_payload(uuid))
+}
+
+/// Legacy V1: SHA1withRSA over the SPKI DER — vanilla's original
+/// publicKeySignature form.
 fn sign_v1() -> Option<Vec<u8>> {
-    use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
-    use ring::rand::SystemRandom;
-    let kp = RsaKeyPair::from_pkcs8(&priv_pkcs8_der()).ok()?;
-    let mut sig = vec![0u8; kp.public().modulus_len()];
-    kp.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &pub_spki_der(), &mut sig).ok()?;
-    Some(sig)
+    sha1_with_rsa(&pub_spki_der())
 }
 
 fn b64e(data: &[u8]) -> String {
@@ -172,7 +191,7 @@ fn b64e(data: &[u8]) -> String {
 // ------------------------------------------------------------------ bodies
 /// GET /publickeys — exactly the real Minecraft Services schema (the engine
 /// reads playerCertificateKeys / profilePropertyKeys to verify the profile
-/// key signature). We serve OUR key so the V2 signature chain closes.
+/// key signature). We serve OUR key so the signature chain closes.
 pub fn publickeys_json() -> Vec<u8> {
     let pk = serde_json::json!({ "publicKey": PUB_SPKI_B64 });
     let j = serde_json::json!({
@@ -184,16 +203,27 @@ pub fn publickeys_json() -> Vec<u8> {
 }
 
 /// POST /player/certificates (and GET /privacy/profile/keys) — the profile
-/// key pair in the exact vanilla wire shape.
+/// key pair in the shape horizon_client_render::auth::parse_certificates
+/// reads: a nested keyPair object plus refreshedAfter. The flat top-level
+/// fields (the real POST /player/certificates shape) are kept alongside so
+/// any other engine fork still finds the material where v5.1.7 put it.
 pub fn certificates_json(uuid: &str) -> Vec<u8> {
     let v2 = sign_v2(uuid).unwrap_or_default();
     let v1 = sign_v1().unwrap_or_default();
+    let priv_pem = pem("PRIVATE KEY", &priv_pkcs8_der());
+    let pub_pem = pem("PUBLIC KEY", &pub_spki_der());
     let j = serde_json::json!({
-        "publicKey": pem("PUBLIC KEY", &pub_spki_der()),
+        "keyPair": {
+            "privateKey": priv_pem,
+            "publicKey": pub_pem
+        },
         "publicKeySignature": b64e(&v1),
         "publicKeySignatureV2": b64e(&v2),
-        "privateKey": pem("PRIVATE KEY", &priv_pkcs8_der()),
         "expiresAt": expires_at_iso(),
+        "refreshedAfter": refreshed_after_iso(),
+        // flat shape (v5.1.7 compatibility)
+        "publicKey": pub_pem,
+        "privateKey": priv_pem,
         "refreshedAt": refreshed_at_iso()
     });
     serde_json::to_vec(&j).unwrap_or_default()
@@ -217,48 +247,35 @@ mod tests {
         assert!(p.contains("-----END PUBLIC KEY-----"));
     }
 
-    /// ring's RsaParameters::verify parses a BARE RSAPublicKey (PKCS#1 DER,
-    /// SEQUENCE { n, e }); our wire format is SPKI (what Mojang serves and
-    /// what vanilla Java parses). Extract the inner RSAPublicKey for the test.
-    fn rsapub_from_spki(spki: &[u8]) -> Vec<u8> {
-        let (body, _) = tlv(spki);          // outer SEQUENCE
-        let (_alg, rest) = tlv(body);       // AlgorithmIdentifier
-        let (bits, _) = tlv(rest);          // BIT STRING
-        assert_eq!(bits[0], 0, "no unused bits");
-        bits[1..].to_vec()
-    }
-    fn tlv(d: &[u8]) -> (&[u8], &[u8]) {
-        let (vlen, hlen) = if d[1] & 0x80 == 0 { (d[1] as usize, 2) }
-        else {
-            let n = (d[1] & 0x7f) as usize;
-            let v = d[2..2 + n].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
-            (v, 2 + n)
-        };
-        (&d[hlen..hlen + vlen], &d[hlen + vlen..])
-    }
-
     #[test]
-    fn v2_signature_verifies_against_served_public_key() {
-        use ring::signature::{UnparsedPublicKey, RSA_PSS_2048_8192_SHA256};
+    fn v2_signature_is_sha1_with_rsa_over_uuid_expires_key() {
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::signature::Verifier;
         let uuid = crate::util::offline_uuid("TestPlayer21");
-        let sig = sign_v2(&uuid).expect("v2 signature");
-        assert_eq!(sig.len(), 512, "RSA-4096 PSS signature must be 512 bytes");
-        let mut msg = Vec::new();
-        msg.extend_from_slice(&uuid_bytes(&uuid));
-        msg.extend_from_slice(&expires_millis().to_be_bytes());
-        // a strict verifier parses the SPKI from /publickeys — the SAME key
-        let rsapub = rsapub_from_spki(&pub_spki_der());
-        UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA256, rsapub)
-            .verify(&msg, &sig).expect("V2 PSS signature must verify");
+        let sig_bytes = sign_v2(&uuid).expect("v2 signature");
+        assert_eq!(sig_bytes.len(), 512, "RSA-4096 signature must be 512 bytes");
+        let pubk = rsa::RsaPublicKey::from_public_key_der(&pub_spki_der())
+            .expect("the served SPKI must parse");
+        VerifyingKey::<sha1::Sha1>::new(pubk)
+            .verify(&v2_signed_payload(&uuid),
+                    &Signature::try_from(sig_bytes.as_slice()).expect("sig"))
+            .expect("V2 SHA1withRSA signature must verify against the served key");
     }
 
     #[test]
-    fn v1_signature_verifies() {
-        use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
-        let sig = sign_v1().expect("v1 signature");
-        let rsapub = rsapub_from_spki(&pub_spki_der());
-        UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, rsapub)
-            .verify(&pub_spki_der(), &sig).expect("V1 PKCS1 signature must verify");
+    fn v1_signature_is_sha1_with_rsa_over_spki() {
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::signature::Verifier;
+        let sig_bytes = sign_v1().expect("v1 signature");
+        assert_eq!(sig_bytes.len(), 512, "RSA-4096 signature must be 512 bytes");
+        let pubk = rsa::RsaPublicKey::from_public_key_der(&pub_spki_der())
+            .expect("the served SPKI must parse");
+        VerifyingKey::<sha1::Sha1>::new(pubk)
+            .verify(&pub_spki_der(),
+                    &Signature::try_from(sig_bytes.as_slice()).expect("sig"))
+            .expect("V1 SHA1withRSA signature must verify");
     }
 
     #[test]
@@ -272,13 +289,109 @@ mod tests {
         }
         let cert = certificates_json(&crate::util::offline_uuid("TestPlayer21"));
         let c: serde_json::Value = serde_json::from_slice(&cert).unwrap();
-        assert!(c["publicKey"].as_str().unwrap().starts_with("-----BEGIN PUBLIC KEY-----"));
+        // the pointers the engine's parse_certificates reads
+        assert!(c.pointer("/keyPair/publicKey").and_then(|v| v.as_str()).unwrap_or("")
+                    .starts_with("-----BEGIN PUBLIC KEY-----"),
+                "keyPair.publicKey must be PEM SPKI");
         let hdr: String = ["-----BEGIN ", "PRIVATE", " KEY", "-----"].concat();
-        assert!(c["privateKey"].as_str().unwrap().starts_with(&hdr));
+        assert!(c.pointer("/keyPair/privateKey").and_then(|v| v.as_str()).unwrap_or("")
+                    .starts_with(&hdr),
+                "keyPair.privateKey must be PEM PKCS8");
+        assert!(!c["publicKeySignatureV2"].as_str().unwrap_or("").is_empty(),
+                "publicKeySignatureV2 must be present");
+        assert!(!c["publicKeySignature"].as_str().unwrap_or("").is_empty(),
+                "publicKeySignature must be present");
         assert_eq!(c["publicKeySignatureV2"].as_str().unwrap().len() % 4, 0);
+        // engine timestamps
         assert!(c["expiresAt"].as_str().unwrap().ends_with('Z'));
-        assert!(c["expiresAt"].as_str().unwrap() > c["refreshedAt"].as_str().unwrap(),
-                "expiresAt must be after refreshedAt");
+        assert!(c["refreshedAfter"].as_str().unwrap().ends_with('Z'));
+        assert!(c["expiresAt"].as_str().unwrap() > c["refreshedAfter"].as_str().unwrap(),
+                "expiresAt must be after refreshedAfter");
+        assert!(c.pointer("/refreshedAt").is_some(), "flat refreshedAt kept for older forks");
+        // flat shape kept alongside the nested one
+        assert_eq!(&c["publicKey"], c.pointer("/keyPair/publicKey").unwrap(),
+                "flat and nested publicKey must match");
+        assert_eq!(&c["privateKey"], c.pointer("/keyPair/privateKey").unwrap(),
+                "flat and nested privateKey must match");
+    }
+
+    /// The engine's parse_instant (horizon_client_render::auth), ported 1:1:
+    /// "2022-07-30T23:05:24.548227Z" -> epoch millis.
+    fn engine_parse_instant(text: &str) -> Option<i64> {
+        let text = text.strip_suffix('Z')?;
+        let (date, time) = text.split_once('T')?;
+        let mut date = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+        let (y, m, d) = (date.next()??, date.next()??, date.next()??);
+        let (hms, fraction) = time.split_once('.').unwrap_or((time, ""));
+        let mut hms = hms.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+        let (h, min, s) = (hms.next()??, hms.next()??, hms.next()??);
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
+            return None;
+        }
+        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let millis = format!("{fraction:0<3}")[..3].parse::<i64>().ok()?;
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(((days * 24 + h) * 60 + min) * 60_000 + s * 1000 + millis)
+    }
+
+    fn engine_now_millis() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// THE regression test: a 1:1 port of
+    /// horizon_client_render::auth::parse_certificates over the body we
+    /// serve. If this passes, the engine stops answering
+    /// "Malformed profile key pair response".
+    #[test]
+    fn engine_parse_certificates_accepts_our_body() {
+        use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
+        let uuid = crate::util::offline_uuid("TestPlayer21");
+        let body = String::from_utf8(certificates_json(&uuid)).expect("body is utf8");
+
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let field = |path: &str| v.pointer(path).and_then(|s| s.as_str());
+        // engine pem_der: base64 between the armour lines
+        let pem_der = |pem: &str| -> Option<Vec<u8>> {
+            let body: String = pem.lines()
+                .filter(|l| !l.starts_with("-----"))
+                .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+                .collect();
+            Some(unbase64(&body))
+        };
+
+        // /keyPair/privateKey — PKCS#8 PrivateKeyInfo (engine from_der)
+        let priv_der = pem_der(field("/keyPair/privateKey")
+            .expect("/keyPair/privateKey pointer")).expect("pkcs8 der decodes");
+        let private = rsa::RsaPrivateKey::from_pkcs8_der(&priv_der)
+            .expect("private key parses");
+        // /keyPair/publicKey — X.509 SPKI (engine from_der) and key-match check
+        let key = pem_der(field("/keyPair/publicKey")
+            .expect("/keyPair/publicKey pointer")).expect("spki der decodes");
+        let pubk = rsa::RsaPublicKey::from_public_key_der(&key).expect("public key parses");
+        assert_eq!(pubk, private.to_public_key(),
+                "the private key must be the public key's other half");
+        // /publicKeySignatureV2 — must base64-decode
+        let sig = unbase64(field("/publicKeySignatureV2").expect("/publicKeySignatureV2 pointer"));
+        assert_eq!(sig.len(), 512, "the engine sends this signature on the wire");
+        // /expiresAt and /refreshedAfter — engine parse_instant
+        let expires = engine_parse_instant(field("/expiresAt").expect("/expiresAt pointer"))
+            .expect("expiresAt parses");
+        let refreshed = engine_parse_instant(field("/refreshedAfter").expect("/refreshedAfter pointer"))
+            .expect("refreshedAfter parses");
+        // due_refresh(refreshed_after < now) must be false right after the fetch
+        assert!(refreshed > engine_now_millis(),
+                "refreshedAfter must be in the future, or the engine refetches every join");
+        assert!(expires > refreshed, "the key must outlive its refresh point");
     }
 
     #[test]

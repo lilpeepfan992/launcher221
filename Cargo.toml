@@ -1,6 +1,6 @@
 [package]
 name = "launcher21"
-version = "5.1.7"
+version = "5.1.8"
 edition = "2021"
 description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
 [profile.release]
@@ -16,10 +16,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json", "gzip"] }
 md-5 = "0.10"
-sha1 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 tar = "0.4"
 flate2 = "1"
-ring = "0.17"
+rsa = "0.9"
