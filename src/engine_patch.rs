@@ -6,15 +6,9 @@
 //
 //   A  auth::has_joined        -> zeroed 48-byte Result (offline invite-code
 //                                 sessions work, "failed to verify username" gone)
-//   B  OnlineMode::lan         -> je -> jmp (offline players can host)
 //   U1 lan::Shared::try_admit  -> count := 0, max := 100 (up to 100 players,
 //                                 was 2 — a third join kicked someone;
 //                                 v5.1.4 raises the cap 20 -> 100 per request)
-//   U4 server settings default -> max_players := 100 (the settings struct is
-//                                 built with 2; every consumer — the relay
-//                                 advertisement, the guest list, the UI —
-//                                 reads that default, so U1 alone was not
-//                                 enough: hosts still saw a 2-player world)
 //   U2 friends::host::carry    -> unlimited guest sessions
 //   U3 friends::host::share    -> unlimited relay joins
 //   D1 discovery endpoint      -> local launcher skin service (ely.by skins)
@@ -24,6 +18,41 @@
 //   E  realms host             -> local service (Realms screen opens with an
 //                                 empty list instead of hanging on the paid
 //                                 Microsoft endpoint)
+//   F  frame::contents cap     -> clientbound frame cap 8 MB -> 32 MB (v5.1.9).
+//                                 The engine shares a world's join payload as
+//                                 ONE frame (SharedFrames::contents, built
+//                                 once into a OnceLock<Result<..>>). Vanilla's
+//                                 clientbound cap is 2^23-1 = 8 MB; once a
+//                                 world's registered content grows past it,
+//                                 the build fails with "Packet too big" and
+//                                 the ERROR IS CACHED FOREVER — every later
+//                                 join dies in microseconds and the client
+//                                 loops "disconnected: End of stream" (the
+//                                 engine maps a connection closed without a
+//                                 disconnect packet to disconnect.endOfStream).
+//                                 Raising the Horizon-native cap to 32 MB lets
+//                                 the shared payload build again. The
+//                                 serverbound cap (0x1fffff, vanilla's 2^21-1)
+//                                 is kept for vanilla-server compatibility.
+//
+//   RETIRED in v5.1.9 (both were on this chain since v5.1.3-v5.1.6):
+//   B  OnlineMode::lan je->jmp — the unconditional jump enters the Arc-clone
+//      branch even when auth::CURRENT is not initialized (no session yet):
+//      the Server thread dereferences a NULL Arc at world open and the game
+//      dies with SIGSEGV in <OnlineMode>::lan (reproduced under gdb). The
+//      launcher always passes a session, and ely.by/offline sessions already
+//      take the clone branch through the ORIGINAL check, so B bought nothing
+//      and was a crash waiting for a session-less launch.
+//   U4 "server settings default" 2 -> 100 — on the Nov-22 nightly the pattern
+//      has NO settings-constructor match; its single hit is the state
+//      constructor of the BEE pollination goal (mobs::bee::Pollinate), and
+//      writing 100 there corrupts mob state: the Server thread segfaults in
+//      save::Level::read_world_spawn on every world open (reproduced), and on
+//      real machines the integrated server's connection dies instead —
+//      the client loops "disconnected: End of stream" six times. This was the
+//      root cause of the v5.1.8 "End of stream" bug. With U1 (the actual
+//      admit gate) and U3 (unlimited relay joins) still applied, removing U4
+//      costs nothing but the cosmetic settings panel value.
 //
 // Every patch is same-size, idempotent and verified. If a pattern is not
 // found (engine updated), the patcher returns which steps failed and the
@@ -31,32 +60,30 @@
 
 pub struct PatchReport {
     pub a: bool,
-    pub b: bool,
     pub u1: bool,
     pub u2: bool,
     pub u3: bool,
-    pub u4: bool,
     pub d1: bool,
     pub d2: bool,
     pub d3: bool,
     pub d4: bool,
     pub e: bool,
+    pub f: bool,
 }
 
 impl PatchReport {
-    pub fn all_ok(&self) -> bool { self.a && self.b && self.u1 && self.u2 && self.u3 && self.u4 && self.d1 && self.d2 && self.d3 && self.d4 && self.e }
+    pub fn all_ok(&self) -> bool { self.a && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 && self.d3 && self.d4 && self.e && self.f }
     pub fn failed(&self) -> String {
         let mut f = vec![];
         if !self.a { f.push("license"); }
-        if !self.b { f.push("lan-host"); }
         if !self.u1 { f.push("player-limit"); }
-        if !self.u4 { f.push("player-limit-default"); }
         if !self.u2 { f.push("relay-carry"); }
         if !self.u3 { f.push("relay-share"); }
         if !self.d1 { f.push("skin-discovery"); }
         if !self.d2 { f.push("skin-profile"); }
         if !self.d3 || !self.d4 { f.push("skin-textures"); }
         if !self.e { f.push("realms-host"); }
+        if !self.f { f.push("frame-cap"); }
         f.join(", ")
     }
 }
@@ -308,37 +335,7 @@ fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<Pe
     }
 }
 
-// ---------------------------------------------------------------- patch B (lan host)
-fn patch_b(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> bool {
-    let pat: &[u8] = &[0x8b, 0x05, b'?', b'?', b'?', b'?', 0x85, 0xC0, 0x74, 0x0B, 0x31, 0xC0];
-    let hits = find_all_wc(d, pat);
-    let mut good = vec![];
-    for &h in &hits {
-        let next_off = h + 10; // je is 2 bytes at h+8
-        let next_va = if is_elf {
-            match map_e { Some(m) => m.off2va(next_off as u64), None => None }
-        } else {
-            match map_p { Some(m) => m.off2va(next_off as u64), None => None }
-        };
-        let Some(nva) = next_va else { continue };
-        let tgt_off = match if is_elf {
-            map_e.as_ref().and_then(|m| m.va2off(nva + 0x0B))
-        } else {
-            map_p.as_ref().and_then(|m| m.va2off(nva + 0x0B))
-        } { Some(o) => o as usize, None => continue };
-        if tgt_off + 3 <= d.len() && &d[tgt_off..tgt_off + 3] == &[0x48, 0x8B, 0x05] {
-            good.push(h);
-        }
-    }
-    if good.len() != 1 { return false; }
-    let fo = good[0] + 8;
-    if d[fo] == 0xEB { return true; } // already applied
-    if d[fo] != 0x74 || d[fo + 1] != 0x0B { return false; }
-    d[fo] = 0xEB;
-    true
-}
-
-// ---------------------------------------------------------------- patches U1/U2/U3
+// ---------------------------------------------------------------- patch U1/U2/U3
 fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
     // U1: try_admit — count load + max load [+ test al,al] -> count=0, max=100
     // (v5.1.4: the imm32 of `mov rdx, N` is 0x64 = 100; was 0x14 = 20)
@@ -391,28 +388,26 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
     (u1, u2, u3)
 }
 
-// ---------------------------------------------------------------- patch U4
-/// The server settings struct is constructed with max players = 2. U1 already
-/// forces the admit gate to 100, but every OTHER consumer (the relay "world is
-/// full" advertisement, the guest list, the in-game settings panel) reads the
-/// setting itself — so a hosted world still behaved as 2-player. Rewrite the
-/// constructor's immediate 2 -> 100. Same size, one site per platform:
-///   mov rcx, [reg2 + 0xdf8]; mov dword [rcx + 0x2d0], 2   (x64, Nov-22 build)
-fn patch_u4(d: &mut [u8]) -> bool {
-    let pat: &[u8] = &[0x48, 0x8b, b'?', 0xf8, 0x0d, 0x00, 0x00,
-                       0xc7, 0x81, 0xd0, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
-    let hits = find_all_wc(d, pat);
+// ---------------------------------------------------------------- patch F (frame cap)
+/// horizon_protocol::frame::contents enforces vanilla's packet caps:
+///   flag == 0 -> serverbound 0x1fffff (2^21-1, kept — vanilla compat)
+///   flag != 0 -> clientbound 0x800000 (2^23-1) — RAISED to 0x2000000 (32 MB).
+/// The shared join payload (lan::conn::SharedFrames::contents) is built with
+/// flag != 0 exactly once into a OnceLock<Result<Arc<str>, String>>; a payload
+/// over 8 MB fails there, the error is cached FOREVER, and every later world
+/// join dies in microseconds with "End of stream". Same-size imm32 rewrite,
+/// one site per binary:
+///   b9 ff ff 1f 00   mov ecx,0x1fffff   (kept)
+///   b8 00 00 80 00   mov eax,0x800000   -> b8 00 00 00 02 (0x2000000)
+///   48 0f 44 c1      cmovz rax,rcx
+fn patch_f(d: &mut [u8]) -> bool {
+    let pat: &[u8] = &[0xb9, 0xff, 0xff, 0x1f, 0x00, 0xb8, 0x00, 0x00, 0x80, 0x00, 0x48, 0x0f, 0x44, 0xc1];
+    let hits = find_all(d, pat);
     if hits.len() != 1 { return false; }
-    let h = hits[0];
-    let imm = h + 13; // last 4 bytes are the imm32 little-endian `2`
-    if d[imm..imm + 4] == [0x64, 0x00, 0x00, 0x00] { return true; } // idempotent (100)
-    if d[imm..imm + 4] == [0x14, 0x00, 0x00, 0x00] {
-        // v5.1.3 patch residue (20): still upgrade to 100
-        replace_at(d, imm, &[0x64, 0x00, 0x00, 0x00]);
-        return true;
-    }
-    if d[imm..imm + 4] != [0x02, 0x00, 0x00, 0x00] { return false; }
-    replace_at(d, imm, &[0x64, 0x00, 0x00, 0x00]); // 100
+    let h = hits[0] + 6; // the imm32 of `mov eax,0x800000`
+    if d[h..h + 4] == [0x00, 0x00, 0x00, 0x02] { return true; } // idempotent (32 MB)
+    if d[h..h + 4] != [0x00, 0x00, 0x80, 0x00] { return false; }
+    replace_at(d, h, &[0x00, 0x00, 0x00, 0x02]); // 0x2000000 = 32 MB
     true
 }
 
@@ -531,13 +526,16 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let map_e = if is_elf { ElfMap::parse(data) } else { None };
     let map_p = if is_elf { None } else { PeMap::parse(data) };
     let a = patch_a(data, is_elf, &map_e, &map_p);
-    let b = patch_b(data, is_elf, &map_e, &map_p);
+    // v5.1.9: patch B retired — see the header comment (NULL Arc deref when
+    // auth::CURRENT is not initialized); patch U4 retired — its pattern hits
+    // the bee pollination goal's state constructor on the Nov-22 nightly and
+    // corrupts mob state (the "End of stream" server death bug).
     let (u1, u2, u3) = patch_u(data, is_elf);
-    let u4 = patch_u4(data);
     let (d1, d2) = patch_skins(data, port);
     let (d3, d4) = patch_textures(data);
     let e = patch_e(data, port);
-    PatchReport { a, b, u1, u2, u3, u4, d1, d2, d3, d4, e }
+    let f = patch_f(data);
+    PatchReport { a, u1, u2, u3, d1, d2, d3, d4, e, f }
 }
 
 // ---------------------------------------------------------------- tests
@@ -547,8 +545,10 @@ mod tests {
 
     // gold hashes are produced by patching the exact vanilla nightly client
     // with apply_all(.., patch_port()); update after an engine upgrade
-    const LINUX_EXPECTED: &str = "416719895d9d1960e41e37b973ee54f04994f66bf00fd7a03df9a974a5c8c1bc";
-    const WIN_EXPECTED: &str = "b4c984781f718cac29a1002a5f07b23ade66d375c71ac066089f1688b9c71375";
+    // v5.1.9 chain = A, U1, U2, U3, D1-D4, E, F (B and U4 retired — see the
+    // header comment; U4 was the "End of stream" root cause)
+    const LINUX_EXPECTED: &str = "b4c930fea154442addefc63e43720342a89a6fb28483527135a3188cea6abc66";
+    const WIN_EXPECTED: &str = "af4e10883e4aab3766b559c25dfd135888ab7b4762ea5e9fe04015bf697da230";
 
     fn run(path: &str, is_elf: bool, expected: &str) {
         let data = match std::fs::read(path) {
