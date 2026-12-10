@@ -25,20 +25,21 @@ const LINUX_ARCHIVE_SHA: &str = "55b17afb54469b2075951b6085d99e8410319af52eb7426
 const WIN_ARCHIVE_SHA: &str = "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5";
 const LINUX_VANILLA_CLIENT_SHA: &str = "579585dd22fc9a23491fed12f1960220855311635b472561001522ee9d4941ab";
 const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0eabac324ad2d744e9cad83";
-/// accepted patched client hashes (v5.1.6 chain: 100 players + player-limit
-/// default (U4) + offline sessions + ely.by skin service + local texture
-/// proxy (D3/D4) + local realms host (patch E)).
-/// OLDER CHAINS (v5.1.3 20-players, v5.1.4/v5.1.5 without E) are NOT
-/// accepted: a first v5.1.6 run re-downloads and re-patches the engine
-/// automatically (forced upgrade).
+/// accepted patched client hashes. v5.1.9 chain = A, U1, U2, U3, D1-D4, E, F.
+/// B and U4 are RETIRED (see engine_patch.rs): U4's pattern hit the bee
+/// pollination goal's state constructor on the Nov-22 nightly and corrupted
+/// mob state — the integrated server died at every world open, which clients
+/// saw as the "disconnected: End of stream" loop (the v5.1.8 bug).
+/// OLDER CHAINS (v5.1.6–v5.1.8 with U4/B, and earlier) are NOT accepted: a
+/// first v5.1.9 run re-downloads and re-patches the engine automatically.
 /// NOTE: a client repointed to a non-default skinsrv port (launch-time port
 /// fix) has a different hash — engine_ok also accepts it via the structural
 /// check below.
 const PATCHED_LINUX: &[&str] = &[
-    "416719895d9d1960e41e37b973ee54f04994f66bf00fd7a03df9a974a5c8c1bc", // v5.1.6 chain
+    "b4c930fea154442addefc63e43720342a89a6fb28483527135a3188cea6abc66", // v5.1.9 chain
 ];
 const PATCHED_WIN: &[&str] = &[
-    "b4c984781f718cac29a1002a5f07b23ade66d375c71ac066089f1688b9c71375",  // v5.1.6 chain
+    "af4e10883e4aab3766b559c25dfd135888ab7b4762ea5e9fe04015bf697da230",  // v5.1.9 chain
 ];
 const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the real one via env
 
@@ -158,7 +159,11 @@ fn structurally_patched(client: &std::path::Path) -> bool {
 /// launch skips the hash completely (and a changed/corrupt file fails the
 /// size+mtime match and is re-hashed anyway).
 fn stamp_path(bin_dir: &std::path::Path) -> std::path::PathBuf {
-    bin_dir.join(".l21-client-stamp")
+    // v5.1.9: the file name carries the patch-chain version. Bumping it
+    // invalidates every older stamp so an upgraded launcher re-verifies (and,
+    // when the structural check fails — an old chain without patch F —
+    // re-downloads and re-patches the engine).
+    bin_dir.join(".l21-client-stamp-2")
 }
 
 fn stat_client(p: &std::path::Path) -> Option<(u64, i64)> {
@@ -210,15 +215,21 @@ pub fn refresh_client_stamp(bin_dir: &std::path::Path, client: &std::path::Path,
 /// 100-player + realms + skins chain).
 pub fn client_patched_bytes(d: &[u8]) -> bool {
     let mov100 = b"\x48\xc7\xc2\x64\x00\x00\x00";
-    let u4_100 = b"\xc7\x81\xd0\x02\x00\x00\x64\x00\x00\x00"; // mov dword [rcx+0x2d0],100
+    // v5.1.9 patch F marker: the raised clientbound frame cap inside
+    // horizon_protocol::frame::contents (mov ecx,0x1fffff; mov eax,0x2000000;
+    // cmovz rax,rcx). An older chain (8 MB cap) fails this check and the
+    // engine is re-patched. NOTE: the old u4_100 marker is GONE — U4 is
+    // retired (its pattern hit the bee goal and corrupted mob state; it was
+    // the "End of stream" root cause).
+    let f_32mb = b"\xb9\xff\xff\x1f\x00\xb8\x00\x00\x00\x02\x48\x0f\x44\xc1";
     let expect_mov100 = if cfg!(windows) { 2 } else { 1 };
     // current_embedded_port matches only "127.0.0.1:<5 digits>/minecraft/client",
     // which does not exist in a vanilla binary — a strong patch marker.
     let Some(port) = crate::engine_patch::current_embedded_port(d) else { return false };
     let realms = format!("127.0.0.1:{}/realms", port);
     crate::engine_patch::find_all(d, mov100).len() >= expect_mov100
-        && crate::engine_patch::find_all(d, u4_100).len() >= 1
         && crate::engine_patch::find_all(d, realms.as_bytes()).len() >= 1
+        && crate::engine_patch::find_all(d, f_32mb).len() >= 1
 }
 
 /// Make sure the engine is ready: patched client + prepare. Downloads and
@@ -453,19 +464,21 @@ mod tests {
 /// optional ones (a missing pattern means the engine changed — vanilla still runs).
 fn verify_patched(buf: &[u8], is_elf: bool, rep: &crate::engine_patch::PatchReport) -> Result<(), String> {
     let mov100 = b"\x48\xc7\xc2\x64\x00\x00\x00";
-    let u4_100 = b"\xc7\x81\xd0\x02\x00\x00\x64\x00\x00\x00";
+    // v5.1.9: patch F — the raised clientbound frame cap (join-payload fix).
+    // The old u4_100 marker is gone: U4 is retired (it corrupted mob state).
+    let f_32mb = b"\xb9\xff\xff\x1f\x00\xb8\x00\x00\x00\x02\x48\x0f\x44\xc1";
     let expect_mov100 = if is_elf { 1 } else { 2 };
     let disc = format!("http://127.0.0.1:{}/minecraft/client", crate::engine_patch::patch_port());
     let prof = format!("http://127.0.0.1:{}/minecraft/profile", crate::engine_patch::patch_port());
     let realms = format!("http://127.0.0.1:{}/realms", crate::engine_patch::patch_port());
     let n100 = find_all(buf, mov100).len();
-    let nu4 = find_all(buf, u4_100).len();
+    let nf = find_all(buf, f_32mb).len();
     let nd = find_all(buf, disc.as_bytes()).len();
     let np = find_all(buf, prof.as_bytes()).len();
     let nr = find_all(buf, realms.as_bytes()).len();
-    if n100 < expect_mov100 || nu4 < 1 || nd < 2 || np < 1 || nr < 1 {
-        return Err(format!("patch verification failed (mov100 {}/{}, u4 {}, disc {}, prof {}, realms {})",
-                           n100, expect_mov100, nu4, nd, np, nr));
+    if n100 < expect_mov100 || nf < 1 || nd < 2 || np < 1 || nr < 1 {
+        return Err(format!("patch verification failed (mov100 {}/{}, frame-cap {}, disc {}, prof {}, realms {})",
+                           n100, expect_mov100, nf, nd, np, nr));
     }
     if !rep.all_ok() {
         // non-fatal: engine updated upstream, patched subset still applied
