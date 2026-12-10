@@ -263,16 +263,36 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
     if !server.is_empty() { cmd.arg(format!("--quickPlayMultiplayer={}", server)); }
     cmd.arg("--session-stdin");
     cmd.current_dir(&game_dir);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+    cmd.stdin(Stdio::piped());
+    // v5.1.9: BOTH stdout and stderr go to client.log. stdout used to be
+    // discarded — half of the engine's log (including the server-side reason
+    // for every disconnect, printed by the log crate) never reached the file,
+    // which made "End of stream" loops impossible to diagnose from the log.
     let logp = logs_dir.join("client.log");
-    cmd.stderr(std::fs::File::create(&logp).ok().map(Stdio::from).unwrap_or(Stdio::null()));
+    if let Ok(f) = std::fs::File::create(&logp) {
+        let f2 = f.try_clone().ok();
+        cmd.stdout(Stdio::from(f));
+        match f2 { Some(f2) => { cmd.stderr(Stdio::from(f2)); }, None => { cmd.stderr(Stdio::null()); } }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     cmd.env("HORIZON_PLAYER_NAME", &sess.name);
+    // v5.1.9: net-layer diagnostics. The engine's lan module logs connection
+    // teardown reasons only when this is set; without it a "End of stream"
+    // loop shows nothing about WHY the server dropped the join.
+    cmd.env("HORIZON_NET_DEBUG", "1");
     // point the engine at our local discovery/skin service: this is what makes
     // ALL ely.by skins (own + friends) render inside the game, even offline
     // (the baked-in port was already repointed above, on the same read)
     let port = { let c = core.lock().unwrap(); c.skinsrv_port };
     if port > 0 {
         cmd.env("HORIZON_API_DISCOVERY", format!("http://127.0.0.1:{}/minecraft/client", port));
+        // v5.1.9: keep the engine's live-count telemetry OFF the real network.
+        // The ping used to hit telemetry.playhorizon.dev directly; on a slow
+        // or blocked connection it timed out ("the live count ping failed ...
+        // timed out reading response") right in the middle of the join loop.
+        // The local skin service answers /telemetry/... with 204 instantly.
+        cmd.env("HORIZON_TELEMETRY_URL", format!("http://127.0.0.1:{}/telemetry", port));
         say(core, &format!("Skin service: 127.0.0.1:{} (ely.by skins for all players)", port));
     }
 
