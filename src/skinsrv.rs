@@ -85,6 +85,25 @@ fn serve(listener: TcpListener, core: SharedCore) {
                 body.truncate(cl);
             }
             let (status, ctype, rbody) = route(&core, &path_q, &method, &body, &path);
+            // v5.1.9: every engine request lands in logs/skinsrv.log (textures
+            // excluded — they fire dozens per second and would flood it). This
+            // is the join-time diagnostic: a world join calls discovery,
+            // profile, certificates, session/join and profilesByName through
+            // this service; a malformed local answer here is exactly the kind
+            // of failure that used to look like an unexplained "End of stream".
+            if !path_q.starts_with("/t/") && !path_q.starts_with("/texture/") {
+                if let Ok(c) = core.lock() {
+                    let line = format!("{} {} {} {}\n",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs()).unwrap_or(0),
+                        method, path, status);
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true).append(true)
+                        .open(c.paths.logs_dir.join("skinsrv.log"))
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                }
+            }
             let hdr = format!(
                 "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 status, ctype, rbody.len());
@@ -189,6 +208,13 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     }
     if path == "/presence" || path == "/player/report" {
         return ("200 OK", "application/json", b"{}".to_vec());
+    }
+    // v5.1.9: the engine's own live-count telemetry (HORIZON_TELEMETRY_URL
+    // points here — see engine.rs). Any /telemetry/... path is answered with
+    // an instant 204: the ping never leaves the machine and can no longer
+    // time out mid-join on a slow connection.
+    if path.starts_with("/telemetry") {
+        return ("204 No Content", "application/json", Vec::new());
     }
     // v5.1.5: friends / blocklist / telemetry / xbox-login stubs (discovery
     // group "player" + "authentication" point here; nothing leaks to MS).
