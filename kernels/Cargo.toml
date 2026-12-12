@@ -1,0 +1,15 @@
+[package]
+name = "horizon-kernels"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native performance kernels (mesher, noise) for HorizonCore, called from Java via Panama FFM"
+
+[lib]
+name = "horizon_kernels"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

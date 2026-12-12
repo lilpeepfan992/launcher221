@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "horizoncore",
+  "version": "${version}",
+  "name": "HorizonCore",
+  "description": "Performance core of the Horizon Java client: custom world renderer, lighting, ticking, Rust kernels via Panama FFM, ely.by skins.",
+  "authors": ["launcher21 team"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.horizon.core.HorizonCore"]
+  },
+  "mixins": ["horizoncore.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.17.0",
+    "minecraft": "~26.3",
+    "java": ">=22"
+  }
+}
