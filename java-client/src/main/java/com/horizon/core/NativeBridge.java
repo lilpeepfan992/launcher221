@@ -3,7 +3,6 @@ package com.horizon.core;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
-import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
@@ -17,8 +16,8 @@ import java.nio.file.Path;
  */
 public final class NativeBridge {
     private static final Linker LINKER = Linker.nativeLinker();
-    private static MemorySegment versionFn;
-    private static MemorySegment noiseFn;
+    private static MethodHandle versionHandle;
+    private static MethodHandle noiseHandle;
 
     private NativeBridge() {
     }
@@ -26,16 +25,29 @@ public final class NativeBridge {
     /** Вызывается на старте после того, как launcher21 распаковал нативы. */
     public static void load(Path libPath) {
         SymbolLookup lib = SymbolLookup.libraryLookup(libPath, Arena.global());
-        versionFn = lib.find("horizon_kernels_version").orElseThrow(
-                () -> new IllegalStateException("horizon_kernels_version not found in " + libPath));
-        noiseFn = lib.find("horizon_noise_eval").orElseThrow(
-                () -> new IllegalStateException("horizon_noise_eval not found in " + libPath));
+        // Даунколл-хендлы создаются один раз: их создание аллоцирует,
+        // поэтому в горячем пути (каждый кадр/чанк) недопустимо.
+        versionHandle = LINKER.downcallHandle(
+                lib.find("horizon_kernels_version").orElseThrow(
+                        () -> new IllegalStateException("horizon_kernels_version not found in " + libPath)),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT));
+        noiseHandle = LINKER.downcallHandle(
+                lib.find("horizon_noise_eval").orElseThrow(
+                        () -> new IllegalStateException("horizon_noise_eval not found in " + libPath)),
+                FunctionDescriptor.of(ValueLayout.JAVA_FLOAT,
+                        ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
         HorizonCore.LOG.info("[NativeBridge] Rust-ядра загружены: {}", libPath);
     }
 
+    private static IllegalStateException notLoaded() {
+        return new IllegalStateException("NativeBridge.load() не вызван — нативы не распакованы launcher21?");
+    }
+
     public static int kernelsVersion() {
-        MethodHandle h = LINKER.downcallHandle(versionFn,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT));
+        MethodHandle h = versionHandle;
+        if (h == null) {
+            throw notLoaded();
+        }
         try {
             return (int) h.invoke();
         } catch (Throwable t) {
@@ -44,9 +56,10 @@ public final class NativeBridge {
     }
 
     public static float noiseEval(float x, float y, float z) {
-        MethodHandle h = LINKER.downcallHandle(noiseFn,
-                FunctionDescriptor.of(ValueLayout.JAVA_FLOAT,
-                        ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+        MethodHandle h = noiseHandle;
+        if (h == null) {
+            throw notLoaded();
+        }
         try {
             return (float) h.invokeExact(x, y, z);
         } catch (Throwable t) {

@@ -11,10 +11,20 @@
 
 ## Сборка
 
-Требуется JDK 25 (минимум 22 — стабильный Panama FFM).
+Пины первой сборки (2026-12-12): MC **26.3**, Loader **0.20.1**, Loom **1.19.7** (плагин `net.fabricmc.fabric-loom`).
+MC 26.1+ распространяется без обфускации (`client_mappings` в version json нет) — Yarn-маппингов для 26.x не существует, remap-стадия не нужна: `implementation` вместо `modImplementation`. Loom 1.20.x требует заполненный конфиг `mappings` и для 26.x не подходит.
+
+Требуется JDK 25 (минимум 22 — стабильный Panama FFM); сам MC 26.3 требует Java 25 (`java-runtime-epsilon`, major 25).
 
 ```
 cd java-client && gradle build
 ```
 
-Версии Loom/Yarn/Loader помечены `PIN` в `gradle.properties` — пинуются при первой сборке под 26.3. Нативы `horizon_kernels.dll/.so` собираются из `kernels/` (`cargo build --release`) и раскладываются launcher21 в `natives/`.
+Нативы `horizon_kernels.so/.dll` собираются из `kernels/` (`cargo build --release`) и раскладываются launcher21 в `natives/`.
+
+### Инструменты песочницы (постоянные пути)
+
+- Gradle 9.9.4 — `/home/z/my-project/tools/gradle-9.9.4/`
+- JDK 25.0.5.1 (Temurin, полный JDK с `javac`) — `/home/z/my-project/tools/jdk-25.0.5.1+2/`
+- Кэш зависимостей — `GRADLE_USER_HOME=/home/z/my-project/tools/gradle-home`
+- Rust 1.100.1 — `RUSTUP_HOME=/home/z/my-project/tools/rustup`, `CARGO_HOME=/home/z/my-project/tools/cargo` (бинарник в `tools/cargo/bin`)
