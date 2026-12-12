@@ -87,6 +87,7 @@ enum Action {
     SetPage(usize),
     SetWindow { w: u32, h: u32, fs: bool, mem: u32 },
     SetJavaHome(String),
+    SetJavaClient(bool),
     OpenPath(std::path::PathBuf),
     OpenUrl(String),
     LoginNick(String),
@@ -471,6 +472,7 @@ impl App {
                 }
             }
             Action::SetJavaHome(v) => { if let Ok(mut c) = self.core.lock() { c.cfg.java_home_override = v; c.save_cfg(); } }
+            Action::SetJavaClient(v) => { if let Ok(mut c) = self.core.lock() { c.cfg.java_client = v; c.save_cfg(); } }
             Action::OpenPath(p) => {
                 crate::util::mkdir_p(&p);
                 crate::util::open_in_browser_or_folder(&p.to_string_lossy());
@@ -1103,6 +1105,12 @@ impl App {
                     .id(egui::Id::new("java_home"))
                     .hint_text("empty = automatic (data/java)").desired_width(300.0_f32));
                 if resp.changed() { actions.push(Action::SetJavaHome(jh)); }
+            }
+            ui.end_row();
+            ui.label("Java client (Fabric + HorizonCore)");
+            {
+                let mut jc = s.cfg.java_client;
+                if ui.checkbox(&mut jc, "").changed() { actions.push(Action::SetJavaClient(jc)); }
             }
             ui.end_row();
         });
