@@ -127,6 +127,27 @@ pub struct Core {
     pub game_crashed: bool,
     pub crash_report: Option<std::path::PathBuf>,
     pub crash_tail: Vec<String>,
+    // v5.2.0: пресеты загрузчиков снова в строю (Fabric нужен Java-клиенту)
+    pub fabric: LoaderInfo,
+    pub forge: LoaderInfo,
+    pub optifine: LoaderInfo,
+}
+
+/// Состояние пресета загрузчика (страница loaders.rs; fabric используется java_launch).
+#[derive(Clone, Debug, Default)]
+pub struct LoaderInfo {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub installed_ver: String,
+    pub checked: bool,
+    pub available: bool,
+    pub latest: String,
+    pub checking: bool,
+    pub installing: bool,
+    pub install_progress: f32,
+    pub error: String,
+    pub status_line: String,
 }
 
 impl Core {
@@ -149,6 +170,9 @@ impl Core {
             log: VecDeque::new(),
             horizon_build: String::new(), mc_build: String::new(),
             game_crashed: false, crash_report: None, crash_tail: Vec::new(),
+            fabric: LoaderInfo { id: "fabric".into(), name: "Fabric Loader".into(), ..Default::default() },
+            forge: LoaderInfo { id: "forge".into(), name: "Forge".into(), ..Default::default() },
+            optifine: LoaderInfo { id: "optifine".into(), name: "OptiFine".into(), ..Default::default() },
             asset_index_id: String::new(),
             game_child: None, game_exit: String::new(), game_running: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -677,6 +701,12 @@ pub fn job_play(core: &SharedCore, net: &crate::net::Net,
             if !name.trim().is_empty() { c.cfg.nickname = name.trim().to_string(); }
             if !server.trim().is_empty() { c.cfg.server = server.trim().to_string(); }
             c.save_cfg();
+        }
+        // v5.2.0 (этап 1 миграции на Java): Java-клиент MC 26.3 + Fabric Loader + HorizonCore.
+        // Обходят весь путь Rust-движка (engine download/prepare) — файлы игры те же.
+        let java_mode = { core.lock().unwrap().cfg.java_client };
+        if java_mode {
+            return crate::java_launch::play_java(core, net, no_run);
         }
         // engine binaries: download from GitHub when missing/corrupted
         if !crate::github::ensure_engine(core, net) { return false; }
