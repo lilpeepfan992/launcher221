@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub libs: PathBuf,          // data/minecraft/libraries
     pub assets: PathBuf,        // data/minecraft/assets
     pub versions: PathBuf,      // data/minecraft/versions
+    pub loaders_dir: PathBuf,   // data/loaders (fabric/forge/optifine profiles)
     pub prepared: PathBuf,      // data/prepared
     pub java_root: PathBuf,     // data/java
     pub natives_dir: PathBuf,   // data/java-natives
@@ -51,6 +52,7 @@ impl AppPaths {
             libs: mc.join("libraries"),
             assets: mc.join("assets"),
             versions: mc.join("versions"),
+            loaders_dir: data.join("loaders"),
             prepared: data.join("prepared"),
             java_root: data.join("java"),
             natives_dir: data.join("java-natives"),
@@ -75,6 +77,7 @@ impl AppPaths {
 
     pub fn create_dirs(&self) {
         for d in [&self.data, &self.mc, &self.libs, &self.assets, &self.versions,
+                  &self.loaders_dir,
                   &self.prepared, &self.java_root, &self.natives_dir, &self.skins,
                   &self.game_dir, &self.mods_dir, &self.hmods_dir, &self.shaders_dir,
                   &self.rp_dir, &self.saves_dir, &self.maps_dir, &self.datapacks_dir,

@@ -11,6 +11,9 @@ pub struct Config {
     #[serde(default)] pub fullscreen: bool,
     #[serde(default = "d_mem")] pub memory_mb: u32,
     #[serde(default)] pub java_home_override: String,
+    // v5.2.0: Java-клиент (MC 26.3 + Fabric Loader + HorizonCore) вместо Rust-движка Horizon.
+    // По умолчанию выключен — прежний путь (движок) не ломается у существующих пользователей.
+    #[serde(default)] pub java_client: bool,
 }
 fn d_w() -> u32 { 1000 }
 fn d_h() -> u32 { 640 }
@@ -22,6 +25,7 @@ impl Default for Config {
             nickname: String::new(), server: String::new(),
             width: d_w(), height: d_h(), fullscreen: false,
             memory_mb: d_mem(), java_home_override: String::new(),
+            java_client: false,
         }
     }
 }

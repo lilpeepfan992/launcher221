@@ -10,7 +10,10 @@ mod ely;
 mod engine;
 mod engine_patch;
 mod github;
+mod horizoncore_jar;
 mod java;
+mod java_launch;
+mod loaders;
 mod mojang;
 mod msakeys;
 mod net;
@@ -59,6 +62,12 @@ fn main() {
         let server = arg_value(&args, "--server").unwrap_or_default();
         let no_run = args.iter().any(|a| a == "--no-run");
         let force = args.iter().any(|a| a == "--force-prepare");
+        // v5.2.0: --java-client / --rust-engine — выбрать клиент для headless-прогона
+        if let Ok(mut c) = core.lock() {
+            if args.iter().any(|a| a == "--java-client") { c.cfg.java_client = true; }
+            if args.iter().any(|a| a == "--rust-engine") { c.cfg.java_client = false; }
+            c.save_cfg();
+        }
         if !name.is_empty() && !args.iter().any(|a| a == "--no-login") {
             // login by nickname (ely.by if found, offline otherwise) and save the session
             core::job_login(&core, &net, name.clone(), String::new(), false);
