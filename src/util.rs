@@ -40,7 +40,7 @@ pub fn make_executable(p: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(md) = fs::metadata(p) {
+        if let Ok(md) = fs::metadata(p) {
             let mut perm = md.permissions();
             perm.set_mode(perm.mode() | 0o111);
             let _ = fs::set_permissions(p, perm);
