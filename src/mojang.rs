@@ -77,6 +77,13 @@ pub fn fetch_version_json(core: &SharedCore, net: &Net) -> bool {
 }
 
 fn rule_allows(rules: Option<&Value>, os: &str) -> bool {
+    rule_allows_feat(rules, os, None)
+}
+
+/// Rule evaluation with feature support (game args: has_custom_resolution,
+/// has_quick_plays_support). `feats` — карта разрешённых feature-флагов.
+pub(crate) fn rule_allows_feat(rules: Option<&Value>, os: &str,
+                               feats: Option<&serde_json::Map<String, Value>>) -> bool {
     let rules = match rules { Some(r) => r, None => return true };
     let arr = match rules.as_array() { Some(a) => a, None => return true };
     if arr.is_empty() { return true; }
@@ -87,9 +94,21 @@ fn rule_allows(rules: Option<&Value>, os: &str) -> bool {
             if let Some(name) = osobj.get("name").and_then(|v| v.as_str()) {
                 if name != os { ok = false; }
             }
+            if let Some(arch) = osobj.get("arch").and_then(|v| v.as_str()) {
+                if arch != std::env::consts::ARCH { ok = false; }
+            }
         }
-        if let Some(f) = r.get("features") {
-            if f.as_object().map(|o| !o.is_empty()).unwrap_or(false) { ok = false; }
+        if let Some(f) = r.get("features").and_then(|v| v.as_object()) {
+            if !f.is_empty() {
+                match feats {
+                    None => ok = false,
+                    Some(fm) => {
+                        for (k, want) in f {
+                            if fm.get(k) != Some(want) { ok = false; }
+                        }
+                    }
+                }
+            }
         }
         if ok {
             match r.get("action").and_then(|a| a.as_str()) {
@@ -106,10 +125,15 @@ struct DLJob { url: String, dest: PathBuf, sha1: String, label: String, size: u6
 
 pub fn download_game_files(core: &SharedCore, net: &Net) -> bool {
     // caller manages busy state; never re-enter from inside job_play
-    download_game_files_inner(core, net)
+    download_game_files_inner(core, net, true)
 }
 
-fn download_game_files_inner(core: &SharedCore, net: &Net) -> bool {
+/// Java-клиенту серверный jar не нужен (сервер — отдельный этап) — include_server=false.
+pub fn download_game_files_ex(core: &SharedCore, net: &Net, include_server: bool) -> bool {
+    download_game_files_inner(core, net, include_server)
+}
+
+fn download_game_files_inner(core: &SharedCore, net: &Net, include_server: bool) -> bool {
     if !fetch_version_json(core, net) { return false; }
     let vjson = version_json_path(core);
     let bytes = match read_file(&vjson) {
@@ -133,11 +157,13 @@ fn download_game_files_inner(core: &SharedCore, net: &Net) -> bool {
             sha1: CLIENT_SHA1.into(), label: "client 26.3".into(), size });
     }
     if let Some(server) = vj.pointer("/downloads/server") {
-        let url = server.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        if !url.is_empty() {
-            let size = server.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            jobs.push(DLJob { url: url.into(), dest: vdir.join("server.jar"),
-                sha1: SERVER_SHA1.into(), label: "server 26.3".into(), size });
+        if include_server {
+            let url = server.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !url.is_empty() {
+                let size = server.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                jobs.push(DLJob { url: url.into(), dest: vdir.join("server.jar"),
+                    sha1: SERVER_SHA1.into(), label: "server 26.3".into(), size });
+            }
         }
     }
     let mut asset_index_id = String::new();

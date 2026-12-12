@@ -152,7 +152,7 @@ pub fn job_install_loader(core: &SharedCore, net: &Net, id: &str, echo: bool) {
     }
 }
 
-fn maven_rel_path(name: &str) -> String {
+pub(crate) fn maven_rel_path(name: &str) -> String {
     let parts: Vec<&str> = name.split(':').collect();
     if parts.len() < 3 { return String::new(); }
     let g = parts[0].replace('.', "/");
@@ -167,7 +167,7 @@ fn maven_url_for(base: &str, name: &str) -> String {
     format!("{}{}", b, maven_rel_path(name))
 }
 
-fn install_fabric(core: &SharedCore, net: &Net) -> (bool, String, String) {
+pub(crate) fn install_fabric(core: &SharedCore, net: &Net) -> (bool, String, String) {
     let ver = core.lock().unwrap().fabric.latest.clone();
     let mut ver = ver;
     if ver.is_empty() {

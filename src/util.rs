@@ -40,7 +40,7 @@ pub fn make_executable(p: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(md) = fs::metadata(p) {
+        if let Some(md) = fs::metadata(p) {
             let mut perm = md.permissions();
             perm.set_mode(perm.mode() | 0o111);
             let _ = fs::set_permissions(p, perm);
@@ -122,6 +122,23 @@ pub fn offline_uuid(name: &str) -> String {
     h[8] = (h[8] & 0x3f) | 0x80;
     let hx = hex(&h);
     format!("{}-{}-{}-{}-{}", &hx[0..8], &hx[8..12], &hx[12..16], &hx[16..20], &hx[20..32])
+}
+
+/// Base64 decode (standard alphabet, padding optional) — used by the embedded
+/// HorizonCore jar module and ely.by texture payloads.
+pub fn b64_decode(s: &str) -> Vec<u8> {
+    const TBL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut val: u32 = 0;
+    let mut valb: i32 = -8;
+    for c in s.bytes() {
+        if c == b'=' { break; }
+        let f = match TBL.iter().position(|&t| t == c) { Some(f) => f, None => continue };
+        val = (val << 6) | f as u32;
+        valb += 6;
+        if valb >= 0 { out.push(((val >> valb) & 0xFF) as u8); valb -= 8; }
+    }
+    out
 }
 
 pub fn str_trim(s: &str) -> String { s.trim().to_string() }
