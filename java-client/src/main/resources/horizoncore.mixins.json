@@ -4,7 +4,7 @@
   "package": "com.horizon.core.mixin",
   "compatibilityLevel": "JAVA_22",
   "mixins": [],
-  "client": [],
+  "client": ["IntegratedServerMixin"],
   "injectors": {
     "defaultRequire": 1
   }
