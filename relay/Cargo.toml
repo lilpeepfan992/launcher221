@@ -1,0 +1,11 @@
+[package]
+name = "horizon-relay"
+version = "0.3.0"
+edition = "2021"
+description = "horizon-relay — self-hosted invite relay for launcher21 multiplayer (tunnel + room ports)"
+
+[workspace]
+
+[profile.release]
+opt-level = 2
+strip = true
