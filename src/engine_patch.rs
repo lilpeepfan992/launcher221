@@ -34,6 +34,17 @@
 //                                 the shared payload build again. The
 //                                 serverbound cap (0x1fffff, vanilla's 2^21-1)
 //                                 is kept for vanilla-server compatibility.
+//   G  ChatSessionUpdate key cap -> 512 -> 4096 (v5.3.1). The nightly's client
+//                                 signs chat with an RSA-4096 key whose DER
+//                                 encoding is 550 bytes (0x30 0x82 0x02 0x22 …)
+//                                 but the receiving side still caps the key at
+//                                 512 elements, so the host rejects the packet:
+//                                 "[lan] <player> left: Invalid packet 10: 550
+//                                 elements is more than allowed 512" and the
+//                                 joining client sees "disconnected: End of
+//                                 stream". The signature cap in the same read
+//                                 function is already 0x1000 — the key cap is
+//                                 raised to match it (same-size imm32 rewrite).
 //
 //   RETIRED in v5.1.9 (both were on this chain since v5.1.3-v5.1.6):
 //   B  OnlineMode::lan je->jmp — the unconditional jump enters the Arc-clone
@@ -57,6 +68,9 @@
 // Every patch is same-size, idempotent and verified. If a pattern is not
 // found (engine updated), the patcher returns which steps failed and the
 // caller can fall back to the unpatched binary.
+// v5.3.1: apply_all is FULLY idempotent — every step recognizes its own
+// already-applied bytes, so it can be re-run on an installed client to add
+// steps introduced by a newer launcher (the cheap upgrade path: no re-download).
 
 pub struct PatchReport {
     pub a: bool,
@@ -69,10 +83,11 @@ pub struct PatchReport {
     pub d4: bool,
     pub e: bool,
     pub f: bool,
+    pub g: bool,
 }
 
 impl PatchReport {
-    pub fn all_ok(&self) -> bool { self.a && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 && self.d3 && self.d4 && self.e && self.f }
+    pub fn all_ok(&self) -> bool { self.a && self.u1 && self.u2 && self.u3 && self.d1 && self.d2 && self.d3 && self.d4 && self.e && self.f && self.g }
     pub fn failed(&self) -> String {
         let mut f = vec![];
         if !self.a { f.push("license"); }
@@ -84,9 +99,15 @@ impl PatchReport {
         if !self.d3 || !self.d4 { f.push("skin-textures"); }
         if !self.e { f.push("realms-host"); }
         if !self.f { f.push("frame-cap"); }
+        if !self.g { f.push("chat-key-cap"); }
         f.join(", ")
     }
 }
+
+/// v5.3.1: patch-chain identity. Bump whenever the chain changes; the launcher
+/// stamps the installed engine with it and re-patches (locally, no re-download)
+/// when the stamp does not match.
+pub const CHAIN_ID: &str = "5.3.1-g1";
 
 // ---------------------------------------------------------------- mappings
 struct ElfMap { segs: Vec<(u64, u64, u64)> } // (off, va, size)
@@ -358,6 +379,8 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
             u1 = true;
             break;
         }
+        // v5.3.1 idempotency: this variant's already-applied bytes present?
+        if hits.is_empty() && find_all(d, rep).len() == expect { u1 = true; break; }
     }
     // U2: friends::host::carry — lock; cmp rax,7 / jbe -> cmp rax,rax / nop
     let mut u2 = false;
@@ -371,6 +394,8 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
     for (pat, rep, expect) in u2p {
         let hits = find_all(d, pat);
         if hits.len() == *expect { for &h in &hits { replace_at(d, h, rep); } u2 = true; break; }
+        // v5.3.1 idempotency: the already-patched bytes (cmp rax,rax / nop)
+        if hits.is_empty() && find_all(d, rep).len() == *expect { u2 = true; break; }
     }
     // U3: friends::host::share — cmp rax,7 / ja -> cmp rax,rax / nop
     let mut u3 = false;
@@ -384,6 +409,8 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
     for (pat, rep, expect) in u3p {
         let hits = find_all(d, pat);
         if hits.len() == *expect { for &h in &hits { replace_at(d, h, rep); } u3 = true; break; }
+        // v5.3.1 idempotency: the already-patched bytes (cmp rax,rax / nop)
+        if hits.is_empty() && find_all(d, rep).len() == *expect { u3 = true; break; }
     }
     (u1, u2, u3)
 }
@@ -403,12 +430,82 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
 fn patch_f(d: &mut [u8]) -> bool {
     let pat: &[u8] = &[0xb9, 0xff, 0xff, 0x1f, 0x00, 0xb8, 0x00, 0x00, 0x80, 0x00, 0x48, 0x0f, 0x44, 0xc1];
     let hits = find_all(d, pat);
-    if hits.len() != 1 { return false; }
-    let h = hits[0] + 6; // the imm32 of `mov eax,0x800000`
-    if d[h..h + 4] == [0x00, 0x00, 0x00, 0x02] { return true; } // idempotent (32 MB)
-    if d[h..h + 4] != [0x00, 0x00, 0x80, 0x00] { return false; }
-    replace_at(d, h, &[0x00, 0x00, 0x00, 0x02]); // 0x2000000 = 32 MB
-    true
+    if hits.len() == 1 {
+        let h = hits[0] + 6; // the imm32 of `mov eax,0x800000`
+        if d[h..h + 4] != [0x00, 0x00, 0x80, 0x00] { return false; }
+        replace_at(d, h, &[0x00, 0x00, 0x00, 0x02]); // 0x2000000 = 32 MB
+        return true;
+    }
+    // v5.3.1 idempotency: already 32 MB (mov eax,0x2000000)
+    let done: &[u8] = &[0xb9, 0xff, 0xff, 0x1f, 0x00, 0xb8, 0x00, 0x00, 0x00, 0x02, 0x48, 0x0f, 0x44, 0xc1];
+    find_all(d, done).len() == 1
+}
+
+// ---------------------------------------------------------------- patch G (chat key cap)
+/// horizon_protocol::packets::play::ChatSessionUpdate<buf::Codec>::read caps the
+/// RSA public key at 512 elements while the same function reads the signature
+/// with a 4096 cap — and the nightly signs with RSA-4096, whose DER encoding is
+/// 550 bytes. Every join is rejected by the receiving side:
+///   "Invalid packet 10: 550 elements is more than allowed 512"
+///   -> "[lan] <player> left: ..." -> client shows "End of stream".
+/// Same-size imm32 rewrite, key cap 0x200 -> 0x1000 (matches the signature cap):
+///
+/// ELF, ONE site in both horizon-client and horizon-server:
+///   48 8d 7c 24 10    lea rdi,[rsp+0x10]
+///   ba 00 02 00 00    mov edx,0x200        -> ba 00 10 00 00
+///   4c 89 e6 / fe     mov rsi,r12 / r14
+///   ff 15 ..          call read_vec_limited
+///
+/// PE, TWO sites in each exe (the client links two copies of the generic read:
+/// horizon_client_lib and horizon_client crates; the server carries the same
+/// two shapes):
+///   shape 1: 48 8d 4d c0 41 b8 00 02 00 00 48 89 fa
+///            (lea rcx,[rbp-0x40]; mov r8d,0x200; mov rdx,rdi; call rel32)
+///   shape 2: c6 85 9f 02 00 00 01 41 b8 00 02 00 00
+///            (mov byte [rbp+0x29f],1; mov r8d,0x200; ...)
+/// The 0x200 immediates are replaced with 0x1000 in every matched site.
+pub fn patch_g(d: &mut [u8]) -> bool {
+    const NEW: [u8; 4] = [0x00, 0x10, 0x00, 0x00]; // 0x1000 = 4096
+    let is_elf = d.len() > 4 && d[0..4] == [0x7f, b'E', b'L', b'F'];
+    if is_elf {
+        let pat: &[u8] = &[0x48, 0x8d, 0x7c, 0x24, 0x10, 0xba, 0x00, 0x02, 0x00, 0x00];
+        let hits = find_all(d, pat);
+        if hits.len() == 1 {
+            replace_at(d, hits[0] + 6, &NEW);
+            return true;
+        }
+        if hits.is_empty() {
+            // idempotent: the key cap is already 0x1000. NOTE the signature
+            // read shares the same instruction shape, so a VANILLA binary
+            // already contains ONE 0x1000 match — the patched state has TWO.
+            let mut done = pat.to_vec();
+            done[7] = 0x10;
+            return find_all(d, &done).len() >= 2;
+        }
+        return false;
+    }
+    // PE: (pattern, imm32 offset inside the pattern, matches in a patched
+    // binary). Shape 1 shares its shape with the compact instance's signature
+    // read (1 match in vanilla, 2 after the key is patched); shape 2 is unique
+    // to the big-frame instance (0 in vanilla, 1 after).
+    let shapes: [(&[u8], usize, u32); 2] = [
+        (&[0x48, 0x8d, 0x4d, 0xc0, 0x41, 0xb8, 0x00, 0x02, 0x00, 0x00, 0x48, 0x89, 0xfa], 6, 2),
+        (&[0xc6, 0x85, 0x9f, 0x02, 0x00, 0x00, 0x01, 0x41, 0xb8, 0x00, 0x02, 0x00, 0x00], 9, 1),
+    ];
+    let mut ok = true;
+    for (pat, imm, patched_count) in shapes {
+        let hits = find_all(d, pat);
+        if hits.len() == 1 {
+            replace_at(d, hits[0] + imm, &NEW);
+        } else if hits.is_empty() {
+            let mut done = pat.to_vec();
+            done[imm + 1] = 0x10; // imm32 0x200 -> 0x1000
+            if find_all(d, &done).len() < patched_count as usize { ok = false; }
+        } else {
+            ok = false;
+        }
+    }
+    ok
 }
 
 /// The port currently baked into the patched client (from the discovery URL
@@ -466,10 +563,20 @@ fn patch_skins(d: &mut [u8], port: u16) -> (bool, bool) {
     replp.resize(PROF.len(), b'a');
     let h1 = find_all(d, DISC);
     let h2 = find_all(d, PROF);
-    let d1 = h1.len() == 2;
-    let d2 = h2.len() == 1;
+    let mut d1 = h1.len() == 2;
+    let mut d2 = h2.len() == 1;
     for &h in &h1 { replace_at(d, h, &repl); }
     for &h in &h2 { replace_at(d, h, &replp); }
+    // v5.3.1 idempotency: the binary may already point at `port` or at the
+    // port baked into it by an earlier run (launch-time repoint). Accept both.
+    let emb = current_embedded_port(d);
+    let ports: [Option<u16>; 2] = [Some(port), emb];
+    for p in ports.into_iter().flatten() {
+        let l1 = format!("http://127.0.0.1:{}/minecraft/client", p);
+        let l2 = format!("http://127.0.0.1:{}/minecraft/profile", p);
+        if find_all(d, l1.as_bytes()).len() >= 2 { d1 = true; }
+        if find_all(d, l2.as_bytes()).len() >= 1 { d2 = true; }
+    }
     (d1, d2)
 }
 
@@ -535,7 +642,8 @@ pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let (d3, d4) = patch_textures(data);
     let e = patch_e(data, port);
     let f = patch_f(data);
-    PatchReport { a, u1, u2, u3, d1, d2, d3, d4, e, f }
+    let g = patch_g(data);
+    PatchReport { a, u1, u2, u3, d1, d2, d3, d4, e, f, g }
 }
 
 // ---------------------------------------------------------------- tests
@@ -545,12 +653,16 @@ mod tests {
 
     // gold hashes are produced by patching the exact vanilla nightly client
     // with apply_all(.., patch_port()); update after an engine upgrade
-    // v5.1.9 chain = A, U1, U2, U3, D1-D4, E, F (B and U4 retired — see the
-    // header comment; U4 was the "End of stream" root cause)
-    const LINUX_EXPECTED: &str = "b4c930fea154442addefc63e43720342a89a6fb28483527135a3188cea6abc66";
-    const WIN_EXPECTED: &str = "af4e10883e4aab3766b559c25dfd135888ab7b4762ea5e9fe04015bf697da230";
+    // v5.3.1 chain = A, U1, U2, U3, D1-D4, E, F, G (B and U4 retired — see the
+    // header comment; U4 was the "End of stream" root cause; G is the
+    // ChatSessionUpdate RSA-4096 key cap fix, the v5.3.0 "End of stream")
+    const LINUX_EXPECTED: &str = "747cd9d17ec7241114f22ec1349455d67a112e339f15d42cd90c3d081483c91a";
+    const WIN_EXPECTED: &str = "1cab6b45824cf19e1905d706d35c8a38a7a5f53ca2eaec7c7d9c29a8951a79ce";
+    // the previous (v5.1.9) chain golds — patch G must be the ONLY delta
+    const LINUX_PRE_G: &str = "b4c930fea154442addefc63e43720342a89a6fb28483527135a3188cea6abc66";
+    const WIN_PRE_G: &str = "af4e10883e4aab3766b559c25dfd135888ab7b4762ea5e9fe04015bf697da230";
 
-    fn run(path: &str, is_elf: bool, expected: &str) {
+    fn run(path: &str, is_elf: bool, expected: &str, pre_g: &str) {
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => { eprintln!("fixture absent, skip: {}", path); return; }
@@ -564,20 +676,58 @@ mod tests {
             eprintln!("NEW GOLD for {} (is_elf={}): {}", path, is_elf, got_hex);
         }
         assert_eq!(got_hex, expected, "patched hash mismatch for {}", path);
+        // v5.3.1: the chain must be IDEMPOTENT — a second apply on the already
+        // patched binary (the local upgrade path) is a no-op byte-for-byte.
+        let mut buf2 = buf.clone();
+        let rep2 = apply_all(&mut buf2, is_elf, patch_port());
+        assert!(rep2.all_ok(), "re-apply steps incomplete: {}", rep2.failed());
+        assert_eq!(buf2, buf, "apply_all must be idempotent");
+        // v5.3.1: reverting ONLY the chat-key-cap imm32 back to 0x200 must
+        // reproduce the previous chain's gold — proving G is the sole delta.
+        let mut buf3 = buf.clone();
+        revert_g(&mut buf3, is_elf);
+        assert_eq!(crate::util::sha256_bytes(&buf3), pre_g, "reverted chain must match the pre-G gold");
         // port repoint sanity: the patched binary exposes its port and can be
         // repointed to any other 5-digit port and back
         let p0 = current_embedded_port(&buf).expect("embedded port readable");
         assert_eq!(p0, patch_port());
-        let mut buf2 = buf.clone();
-        assert!(repoint_port(&mut buf2, 26233), "repoint to 26233");
-        assert_eq!(current_embedded_port(&buf2), Some(26233));
-        assert!(repoint_port(&mut buf2, patch_port()), "repoint back");
-        assert_eq!(buf2, buf, "repoint roundtrip must be byte-identical");
+        let mut buf4 = buf.clone();
+        assert!(repoint_port(&mut buf4, 26233), "repoint to 26233");
+        assert_eq!(current_embedded_port(&buf4), Some(26233));
+        assert!(repoint_port(&mut buf4, patch_port()), "repoint back");
+        assert_eq!(buf4, buf, "repoint roundtrip must be byte-identical");
+    }
+
+    /// Turn the patched ChatSessionUpdate key cap (0x1000) back into 0x200 —
+    /// the exact inverse of patch G. Identifies the patched KEY site (not the
+    /// signature read, which shares the instruction shape) by its unique
+    /// preceding context:
+    ///   ELF: the key read is reached via `jmp +0x4f` (eb 4f) before the lea;
+    ///   PE shape 1: the compact instance's KEY site is the FIRST match of the
+    ///     done-pattern (its signature read follows in the same function);
+    ///   PE shape 2: unique to the big-frame instance (1 match).
+    fn revert_g(d: &mut [u8], is_elf: bool) {
+        const OLD: [u8; 4] = [0x00, 0x02, 0x00, 0x00];
+        if is_elf {
+            let pat: &[u8] = &[0xeb, 0x4f, 0x48, 0x8d, 0x7c, 0x24, 0x10, 0xba, 0x00, 0x10, 0x00, 0x00];
+            let hits = find_all(d, pat);
+            assert_eq!(hits.len(), 1, "ELF patched key site not found");
+            replace_at(d, hits[0] + 8, &OLD);
+            return;
+        }
+        let pat1: &[u8] = &[0x48, 0x8d, 0x4d, 0xc0, 0x41, 0xb8, 0x00, 0x10, 0x00, 0x00, 0x48, 0x89, 0xfa];
+        let hits1 = find_all(d, pat1);
+        assert_eq!(hits1.len(), 2, "PE shape1 done sites");
+        replace_at(d, hits1[0] + 6, &OLD); // first = the key read
+        let pat2: &[u8] = &[0xc6, 0x85, 0x9f, 0x02, 0x00, 0x00, 0x01, 0x41, 0xb8, 0x00, 0x10, 0x00, 0x00];
+        let hits2 = find_all(d, pat2);
+        assert_eq!(hits2.len(), 1, "PE shape2 done site");
+        replace_at(d, hits2[0] + 9, &OLD);
     }
 
     #[test]
-    fn linux_chain_matches_gold() { run("/tmp/l21-fixtures/linux-client-vanilla", true, LINUX_EXPECTED); }
+    fn linux_chain_matches_gold() { run("/tmp/l21-fixtures/linux-client-vanilla", true, LINUX_EXPECTED, LINUX_PRE_G); }
 
     #[test]
-    fn windows_chain_matches_gold() { run("/tmp/l21-fixtures/win-client-vanilla.exe", false, WIN_EXPECTED); }
+    fn windows_chain_matches_gold() { run("/tmp/l21-fixtures/win-client-vanilla.exe", false, WIN_EXPECTED, WIN_PRE_G); }
 }
