@@ -17,6 +17,7 @@ mod loaders;
 mod mojang;
 mod msakeys;
 mod net;
+mod netplay;
 mod paths;
 mod session;
 mod skinsrv;
@@ -50,6 +51,14 @@ fn main() {
     p.create_dirs();
     let core: Arc<Mutex<core::Core>> = Arc::new(Mutex::new(core::Core::new(p, echo_stdout)));
     let net = net::Net::new();
+
+    // v5.3.0: версия игры и адрес своего relay-сервера можно задать флагами
+    if let Some(v) = arg_value(&args, "--mc-version") {
+        if let Ok(mut c) = core.lock() { c.cfg.mc_version = v.trim().to_string(); c.save_cfg(); }
+    }
+    if let Some(v) = arg_value(&args, "--relay") {
+        if let Ok(mut c) = core.lock() { c.cfg.relay_addr = v.trim().to_string(); c.save_cfg(); }
+    }
 
     if let Some(i) = args.iter().position(|a| a == "--selftest") {
         let _ = i;
