@@ -1097,7 +1097,7 @@ mod horizon_catalog_test {
         let res = crate::catalog::search(&net, &req).expect("search shaders ok");
         eprintln!("Shaders (modrinth): total {}, page results {}", res.total, res.results.len());
         for it in res.results.iter().take(3) {
-            eprintln!("  - {} [{}] source={}", it.title, it.id, it.downloads, it.author);
+            eprintln!("  - {} [{}] source={}", it.title, it.id, it.source);
         }
         assert!(res.total >= 10, "modrinth shaders catalog too small");
         assert!(res.results.iter().all(|i| i.source == "modrinth"), "shaders must come from modrinth");
