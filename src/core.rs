@@ -14,6 +14,12 @@ pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
 pub const LAUNCHER_VERSION: &str = "5.1.8";
 
+/// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
+pub fn selected_version(core: &SharedCore) -> String {
+    let v = { let c = core.lock().unwrap(); c.cfg.mc_version.trim().to_string() };
+    if v.is_empty() { MC_VERSION.to_string() } else { v }
+}
+
 pub type SharedCore = Arc<Mutex<Core>>;
 
 /// Saved login session (data/session.json). The password itself is never stored.
@@ -704,7 +710,9 @@ pub fn job_play(core: &SharedCore, net: &crate::net::Net,
         }
         // v5.2.0 (этап 1 миграции на Java): Java-клиент MC 26.3 + Fabric Loader + HorizonCore.
         // Обходят весь путь Rust-движка (engine download/prepare) — файлы игры те же.
-        let java_mode = { core.lock().unwrap().cfg.java_client };
+        // v5.3.0: старые версии (≠ 26.3) всегда через Java-путь — движок поддерживает только 26.3.
+        let ver_now = selected_version(core);
+        let java_mode = { core.lock().unwrap().cfg.java_client } || ver_now != MC_VERSION;
         if java_mode {
             return crate::java_launch::play_java(core, net, no_run);
         }
