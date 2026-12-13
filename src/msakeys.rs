@@ -98,6 +98,31 @@ fn iso_from_unix(secs: i64, nanos: u32) -> String {
             y, m, d, tod / 3600, tod / 60 % 60, tod % 60, nanos)
 }
 
+/// v5.3.2: whole-second inverse of iso_from_unix — parses the launcher's own
+/// ISO timestamps ("YYYY-MM-DDTHH:MM:SS(.fraction)?Z", fraction ignored).
+/// Exists so the certificates body can be checked against its V2 signature
+/// (the signature covers uuid || expiresAt-millis || key).
+pub fn iso_to_unix_seconds(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let num = |a: usize, n: usize| -> i64 {
+        b.get(a..a + n)
+            .and_then(|x| std::str::from_utf8(x).ok())
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let (y, mo, d) = (num(0, 4), num(5, 2), num(8, 2));
+    let (h, mi, sec) = (num(11, 2), num(14, 2), num(17, 2));
+    // days_from_civil (Howard Hinnant) — inverse of civil_from_days above
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 / 400 } else { (y2 - 399) / 400 };
+    let yoe = y2 - era * 400;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + h * 3600 + mi * 60 + sec
+}
+
 fn now_unix() -> (i64, u32) {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -105,9 +130,18 @@ fn now_unix() -> (i64, u32) {
 }
 
 /// Profile keys live 36 hours in vanilla — mirror that.
-pub fn expires_at_iso() -> String {
-    let (s, n) = now_unix();
-    iso_from_unix(s + 36 * 3600, n)
+/// v5.3.2: the signature and the expiresAt field MUST come from the same
+/// timestamp: they used to be computed in two separate `now()` calls, and
+/// when those straddled a second boundary the engine rejected the V2
+/// signature it had just been served ("Invalid profile public key signature"
+/// once in a while on join). Callers take ONE expires_seconds() and pass it
+/// to both v2_signed_payload() and iso_from_unix().
+pub fn expires_seconds() -> i64 {
+    let (s, _) = now_unix();
+    s + 36 * 3600
+}
+pub fn expires_at_from(expires_s: i64) -> String {
+    iso_from_unix(expires_s, 0)
 }
 pub fn refreshed_at_iso() -> String {
     let (s, n) = now_unix();
@@ -119,10 +153,6 @@ pub fn refreshed_at_iso() -> String {
 pub fn refreshed_after_iso() -> String {
     let (s, n) = now_unix();
     iso_from_unix(s + 24 * 3600, n)
-}
-pub fn expires_millis() -> u64 {
-    let (s, _) = now_unix();
-    (s + 36 * 3600) as u64 * 1000
 }
 
 // ------------------------------------------------------------------ signing
@@ -155,17 +185,19 @@ fn sha1_with_rsa(message: &[u8]) -> Option<Vec<u8>> {
 
 /// The V2 signature payload the engine verifies
 /// (secure_chat::ProfileKey::signed_payload): uuid || expiresAt-millis || key.
-pub fn v2_signed_payload(uuid: &str) -> Vec<u8> {
+pub fn v2_signed_payload(uuid: &str, expires_s: i64) -> Vec<u8> {
     let mut msg = Vec::with_capacity(24 + pub_spki_der().len());
     msg.extend_from_slice(&uuid_bytes(uuid));
-    msg.extend_from_slice(&expires_millis().to_be_bytes());
+    msg.extend_from_slice(&(expires_s as u64 * 1000).to_be_bytes());
     msg.extend_from_slice(&pub_spki_der());
     msg
 }
 
 /// V2: SHA1withRSA over uuid || expiresAt-millis || SPKI-DER.
+/// NOTE (v5.3.2): production callers must build the payload with the SAME
+/// expires_s they put into the body's expiresAt — see certificates_json.
 fn sign_v2(uuid: &str) -> Option<Vec<u8>> {
-    sha1_with_rsa(&v2_signed_payload(uuid))
+    sha1_with_rsa(&v2_signed_payload(uuid, expires_seconds()))
 }
 
 /// Legacy V1: SHA1withRSA over the SPKI DER — vanilla's original
@@ -208,7 +240,12 @@ pub fn publickeys_json() -> Vec<u8> {
 /// fields (the real POST /player/certificates shape) are kept alongside so
 /// any other engine fork still finds the material where v5.1.7 put it.
 pub fn certificates_json(uuid: &str) -> Vec<u8> {
-    let v2 = sign_v2(uuid).unwrap_or_default();
+    // v5.3.2: one expiry timestamp for the signature AND the body field —
+    // they used to come from two separate now() reads and disagreed by one
+    // second whenever a second boundary was crossed between them, which made
+    // the engine reject the key it had just received.
+    let expires_s = expires_seconds();
+    let v2 = sha1_with_rsa(&v2_signed_payload(uuid, expires_s)).unwrap_or_default();
     let v1 = sign_v1().unwrap_or_default();
     let priv_pem = pem("PRIVATE KEY", &priv_pkcs8_der());
     let pub_pem = pem("PUBLIC KEY", &pub_spki_der());
@@ -219,7 +256,7 @@ pub fn certificates_json(uuid: &str) -> Vec<u8> {
         },
         "publicKeySignature": b64e(&v1),
         "publicKeySignatureV2": b64e(&v2),
-        "expiresAt": expires_at_iso(),
+        "expiresAt": expires_at_from(expires_s),
         "refreshedAfter": refreshed_after_iso(),
         // flat shape (v5.1.7 compatibility)
         "publicKey": pub_pem,
@@ -253,14 +290,43 @@ mod tests {
         use rsa::pkcs1v15::{Signature, VerifyingKey};
         use rsa::signature::Verifier;
         let uuid = crate::util::offline_uuid("TestPlayer21");
-        let sig_bytes = sign_v2(&uuid).expect("v2 signature");
+        // v5.3.2: the payload is built ONCE and the same bytes are signed and
+        // verified — the old form called v2_signed_payload() twice, and the
+        // two reads of now() disagreed by one second ~every few runs
+        // (second-granularity expiry), making this test (and, worse, the
+        // real certificates body) flaky.
+        let msg = v2_signed_payload(&uuid, expires_seconds());
+        let sig_bytes = sha1_with_rsa(&msg).expect("v2 signature");
         assert_eq!(sig_bytes.len(), 512, "RSA-4096 signature must be 512 bytes");
         let pubk = rsa::RsaPublicKey::from_public_key_der(&pub_spki_der())
             .expect("the served SPKI must parse");
         VerifyingKey::<sha1::Sha1>::new(pubk)
-            .verify(&v2_signed_payload(&uuid),
+            .verify(&msg,
                     &Signature::try_from(sig_bytes.as_slice()).expect("sig"))
             .expect("V2 SHA1withRSA signature must verify against the served key");
+    }
+
+    /// v5.3.2: the certificates body must embed the SAME expiry the V2
+    /// signature was computed over — this is what used to disagree by one
+    /// second when two now() reads straddled a second boundary.
+    #[test]
+    fn certificates_body_expires_match_the_v2_signature() {
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::signature::Verifier;
+        let uuid = crate::util::offline_uuid("TestPlayer21");
+        let body = certificates_json(&uuid);
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // parse the embedded expiresAt back to unix millis
+        let exp_iso = j["expiresAt"].as_str().unwrap();
+        let exp_s = iso_to_unix_seconds(exp_iso);
+        let pubk = rsa::RsaPublicKey::from_public_key_der(&pub_spki_der()).unwrap();
+        let sig_b64 = j["publicKeySignatureV2"].as_str().unwrap();
+        let sig = unbase64(sig_b64);
+        VerifyingKey::<sha1::Sha1>::new(pubk)
+            .verify(&v2_signed_payload(&uuid, exp_s),
+                    &Signature::try_from(sig.as_slice()).expect("sig"))
+            .expect("the served V2 signature must verify over the served expiresAt");
     }
 
     #[test]
@@ -398,5 +464,8 @@ mod tests {
     fn iso_clock_matches_epoch() {
         assert_eq!(iso_from_unix(0, 0), "1970-01-01T00:00:00.000000000Z");
         assert_eq!(iso_from_unix(1733556000, 500), "2024-12-07T07:20:00.000000500Z");
+        // v5.3.2: the seconds inverse must round-trip both ways
+        assert_eq!(iso_to_unix_seconds("2024-12-07T07:20:00.000000500Z"), 1733556000);
+        assert_eq!(iso_to_unix_seconds(&iso_from_unix(1797123456, 0)), 1797123456);
     }
 }
