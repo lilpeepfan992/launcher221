@@ -35,6 +35,45 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.iter().position(|a| a == key).and_then(|i| args.get(i + 1).cloned())
 }
 
+// ---- v5.3.1: never die silently -------------------------------------------
+// A GUI process with no console and no window looks "dead" to the user: the
+// exe is clicked, nothing opens, no data/ appears, no error anywhere. Every
+// startup path now writes what it does into data/logs/launcher-gui.log, and
+// any panic / window failure pops a native MessageBox (Windows) or stderr.
+fn write_gui_log(logs_dir: &std::path::Path, msg: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(logs_dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[ts {}] {}\n", stamp, msg);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_dir.join("launcher-gui.log"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(windows)]
+fn show_error_box(text: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        MessageBoxW(0, wide(text).as_ptr(), wide("Launcher21 error").as_ptr(), 0x10);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_box(text: &str) {
+    eprintln!("{}", text);
+}
+
 fn load_window_icon() -> Option<egui::IconData> {
     let png = include_bytes!(concat!(env!("OUT_DIR"), "/assets/launcher21_icon.png"));
     let img = image::load_from_memory(png).ok()?;
@@ -49,6 +88,20 @@ fn main() {
 
     let p = paths::AppPaths::init();
     p.create_dirs();
+
+    // v5.3.1: every crash is visible — log file + native message box.
+    {
+        let logs_dir = p.logs_dir.clone();
+        let echo = echo_stdout;
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = format!("Launcher21 crashed: {}", info);
+            write_gui_log(&logs_dir, &msg);
+            if echo { eprintln!("{}", msg); }
+            show_error_box(&msg);
+        }));
+    }
+    write_gui_log(&p.logs_dir, "launcher started");
+
     let core: Arc<Mutex<core::Core>> = Arc::new(Mutex::new(core::Core::new(p, echo_stdout)));
     let net = net::Net::new();
 
@@ -106,12 +159,17 @@ fn main() {
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let core_gui = core.clone();
-    eframe::run_native("launcher21", options, Box::new(move |cc| {
+    let logs_dir = core.lock().map(|c| c.paths.logs_dir.clone()).unwrap_or_default();
+    let result = eframe::run_native("launcher21", options, Box::new(move |cc| {
         Ok(Box::new(ui::App::new(cc, core_gui, net, false)))
-    }))
-    .map_err(|e| {
-        eprintln!("Failed to open window: {}", e);
-        eprintln!("A graphical session (X11/Wayland) is required on Linux. For headless use: launcher21 --headless --no-run");
-    })
-    .ok();
+    }));
+    if let Err(e) = result {
+        let msg = format!(
+            "Launcher21 could not open its window:\n{}\n\nOn Linux a graphical session (X11/Wayland) is required.\nFor servers/headless use: launcher21 --headless --no-run\n\nOn Windows the usual causes are: running the exe from inside an archive (unpack it first),\nRDP/VM sessions without OpenGL, or an outdated GPU driver.\nDetails were written to data/logs/launcher-gui.log",
+            e
+        );
+        write_gui_log(&logs_dir, &format!("window failed: {}", e));
+        if echo_stdout { eprintln!("{}", msg); }
+        show_error_box(&msg);
+    }
 }

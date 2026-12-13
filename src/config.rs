@@ -22,6 +22,10 @@ pub struct Config {
     #[serde(default)] pub relay_addr: String,
     // v5.3.0: авто-инвайт при «Открыть для сети» (детект порта, invite.json, строка в логе лаунчера).
     #[serde(default = "d_true")] pub lan_invite: bool,
+    // v5.3.2: модель скина для локального скина ("" = авто-детект по png,
+    // "standard" = Steve, "slim" = Alex). Движок читает модель из metadata
+    // профиля, а не из png — без этого slim-пнг рисовался Сттивом.
+    #[serde(default)] pub skin_model: String,
 }
 fn d_w() -> u32 { 1000 }
 fn d_h() -> u32 { 640 }
@@ -39,6 +43,7 @@ impl Default for Config {
             mc_version: String::new(),
             relay_addr: String::new(),
             lan_invite: true,
+            skin_model: String::new(),
         }
     }
 }

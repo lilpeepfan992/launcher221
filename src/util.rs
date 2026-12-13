@@ -124,6 +124,24 @@ pub fn offline_uuid(name: &str) -> String {
     format!("{}-{}-{}-{}-{}", &hx[0..8], &hx[8..12], &hx[12..16], &hx[16..20], &hx[20..32])
 }
 
+/// v5.3.2: detect the skin model ("slim"/"standard") from the png pixels.
+/// The engine renders arms from the profile's `metadata.model`, never from the
+/// png shape — a slim-format png applied as a local skin without a matching
+/// metadata model shows Steve arms. Heuristic (the same one ely.by and most
+/// launchers use): in a 64x64 skin the top-left corner pixel of the arm tower
+/// at (54,20) is OPAQUE on slim skins and transparent on classic ones.
+/// Legacy 64x32 skins are always "standard"; HD skins scale the probe point.
+pub fn skin_model_detect(png_bytes: &[u8]) -> Option<&'static str> {
+    let img = image::load_from_memory(png_bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 64 && h == 32 { return Some("standard"); } // legacy layout
+    if h != w || (w != 64 && w != 128) { return None; } // unknown layout
+    let s = (w / 64) as u32; // 1 for 64x64, 2 for 128x128
+    let px = rgba.get_pixel(54 * s, 20 * s);
+    Some(if px.0[3] > 0 { "slim" } else { "standard" })
+}
+
 /// Base64 decode (standard alphabet, padding optional) — used by the embedded
 /// HorizonCore jar module and ely.by texture payloads.
 pub fn b64_decode(s: &str) -> Vec<u8> {
@@ -185,5 +203,60 @@ pub fn open_in_browser_or_folder(p: &str) {
     {
         let ok = std::process::Command::new("xdg-open").arg(p).spawn().is_ok();
         if !ok { let _ = std::process::Command::new("open").arg(p).spawn(); }
+    }
+}
+
+// -------------------------------------------------------------- tests (v5.3.2)
+#[cfg(test)]
+mod skin_model_tests {
+    use super::*;
+
+    fn png_of(w: u32, h: u32, opaque_at: Option<(u32, u32)>) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(w, h);
+        if let Some((x, y)) = opaque_at {
+            img.put_pixel(x, y, image::Rgba([255, 120, 40, 255]));
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn slim_detected_from_opaque_arm_pixel() {
+        // 64x64 with an opaque pixel at the slim probe point (54,20)
+        let b = png_of(64, 64, Some((54, 20)));
+        assert_eq!(skin_model_detect(&b), Some("slim"));
+    }
+
+    #[test]
+    fn standard_when_arm_pixel_transparent() {
+        let b = png_of(64, 64, None);
+        assert_eq!(skin_model_detect(&b), Some("standard"));
+    }
+
+    #[test]
+    fn legacy_64x32_is_always_standard() {
+        let b = png_of(64, 32, Some((54, 20)));
+        assert_eq!(skin_model_detect(&b), Some("standard"));
+    }
+
+    #[test]
+    fn hd_128_skin_scales_the_probe_point() {
+        let b = png_of(128, 128, Some((108, 40)));
+        assert_eq!(skin_model_detect(&b), Some("slim"));
+        let b = png_of(128, 128, None);
+        assert_eq!(skin_model_detect(&b), Some("standard"));
+    }
+
+    #[test]
+    fn unknown_layout_returns_none() {
+        let b = png_of(32, 32, None);
+        assert_eq!(skin_model_detect(&b), None);
+    }
+
+    #[test]
+    fn garbage_is_not_a_skin() {
+        assert_eq!(skin_model_detect(b"not a png at all"), None);
+        assert_eq!(skin_model_detect(&[]), None);
     }
 }

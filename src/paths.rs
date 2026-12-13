@@ -88,3 +88,29 @@ impl AppPaths {
 }
 
 pub fn path_join(a: &Path, b: &str) -> PathBuf { a.join(b) }
+
+/// v5.3.2: is the file older than `secs` seconds? Missing file counts as
+/// stale. Used by the skin caches (avatar + texture cache TTL) so a skin
+/// changed upstream (ely.by) propagates instead of being cached forever.
+pub fn file_stale(p: &Path, secs: u64) -> bool {
+    match std::fs::metadata(p).and_then(|m| m.modified()) {
+        Ok(t) => match t.elapsed() {
+            Ok(age) => age.as_secs() >= secs,
+            Err(_) => false, // clock skew — treat as fresh
+        },
+        Err(_) => true,
+    }
+}
+
+/// v5.3.2: backdate a file's mtime by `secs` seconds (cache TTL tests).
+#[cfg(test)]
+pub fn file_backdate(p: &Path, secs: u64) -> bool {
+    use std::fs::FileTimes;
+    match std::fs::OpenOptions::new().write(true).open(p) {
+        Ok(f) => {
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            f.set_times(FileTimes::new().set_modified(past)).is_ok()
+        }
+        Err(_) => false,
+    }
+}
