@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.1.8";
+pub const LAUNCHER_VERSION: &str = "5.3.2";
 
 /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
 pub fn selected_version(core: &SharedCore) -> String {
@@ -122,6 +122,8 @@ pub struct Core {
     // skin avatar rgba (head crop) for the UI
     pub skin_rgba: Option<(Vec<u8>, usize, usize)>, // pixels, w, h
     pub skin_for: String,
+    // v5.3.2: the WHOLE active skin decoded for the launcher preview
+    pub skin_full_rgba: Option<(Vec<u8>, usize, usize)>,
     // icon pixels fetched by ui_icons
     pub icon_pixels: HashMap<String, (Vec<u8>, [usize; 2])>,
     pub icon_failed: HashSet<String>,
@@ -185,7 +187,7 @@ impl Core {
             session, login_status: String::new(), login_busy: false,
             local_skin,
             skinsrv_port: 0,
-            skin_rgba: None, skin_for: String::new(),
+            skin_rgba: None, skin_for: String::new(), skin_full_rgba: None,
             icon_pixels: HashMap::new(), icon_failed: HashSet::new(),
             pages: [
                 CatalogPage::new(CatalogKind::Packs, "Resource Packs"),
@@ -206,21 +208,46 @@ impl Core {
     }
 
     /// Head avatar of the active skin (local override, ely.by url or none).
+    /// v5.3.2: also decodes the whole skin for the launcher preview, describes
+    /// the active source, and re-fetches the avatar cache when stale so a skin
+    /// changed on ely.by actually reaches the launcher.
     pub fn refresh_skin(&mut self) {
         self.skin_rgba = None;
+        self.skin_full_rgba = None;
         self.skin_for.clear();
         // resolve the source png: local override > ely.by url (cached)
-        let src = if self.local_skin.is_file() {
-            Some(self.local_skin.clone())
+        let (src, what) = if self.local_skin.is_file() {
+            (Some(self.local_skin.clone()), "custom skin file (applied in the launcher)".to_string())
         } else {
             let url = self.session.as_ref().map(|s| s.skin_url.clone()).unwrap_or_default();
-            if url.is_empty() { None } else {
-                let cache = self.paths.skins.join("player.png");
-                if !cache.is_file() {
-                    let net = crate::net::Net::new();
-                    if let Ok(b) = net.http_get(&url) { let _ = crate::util::write_file(&cache, &b); }
+            if url.is_empty() {
+                // no ely.by skin on the session: try the public skinsystem by
+                // nickname (same fallback the skin service uses in game)
+                let nick = self.cfg.nickname.clone();
+                if nick.is_empty() { (None, String::new()) }
+                else {
+                    let u = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&nick));
+                    let cache = self.paths.skins.join("player.png");
+                    if crate::paths::file_stale(&cache, 600) {
+                        let net = crate::net::Net::new();
+                        if let Ok(b) = net.http_get(&u) {
+                            if b.starts_with(&[0x89, b'P', b'N', b'G']) { let _ = crate::util::write_file(&cache, &b); }
+                        }
+                    }
+                    if cache.is_file() { (Some(cache), format!("ely.by skin of '{}'", nick)) } else { (None, String::new()) }
                 }
-                if cache.is_file() { Some(cache) } else { None }
+            } else {
+                let cache = self.paths.skins.join("player.png");
+                // v5.3.2: re-fetch the profile skin when the cache copy is older
+                // than 10 minutes (previously cached forever — a skin changed on
+                // ely.by never reached the launcher until the cache was wiped)
+                if crate::paths::file_stale(&cache, 600) {
+                    let net = crate::net::Net::new();
+                    if let Ok(b) = net.http_get(&url) {
+                        if b.starts_with(&[0x89, b'P', b'N', b'G']) { let _ = crate::util::write_file(&cache, &b); }
+                    }
+                }
+                if cache.is_file() { (Some(cache), "ely.by profile skin".to_string()) } else { (None, String::new()) }
             }
         };
         let Some(p) = src else { return };
@@ -232,7 +259,8 @@ impl Core {
                 let mut head = Vec::with_capacity(8 * 8 * 4);
                 for y in 8..16 { for x in 8..16 { head.extend_from_slice(rgba.get_pixel(x, y).0.as_slice()); } }
                 self.skin_rgba = Some((head, 8, 8));
-                self.skin_for = self.cfg.nickname.clone();
+                self.skin_full_rgba = Some((rgba.into_raw(), w as usize, h as usize));
+                self.skin_for = if what.is_empty() { format!("skin ({}x{})", w, h) } else { format!("{} — {}x{}", what, w, h) };
             }
         }
     }
@@ -497,6 +525,29 @@ fn job_skin_check(core: &SharedCore, _net: &crate::net::Net) {
             }
             Err(e) => { say(core, &format!("FAIL: /minecraft/profile: {}", e)); ok_all = false; }
         }
+        // 2b) v5.3.2: local skin override — validate the png + report the model
+        let (lskin, cfg_model) = { let c = core.lock().unwrap();
+            (c.local_skin.clone(), c.cfg.skin_model.clone()) };
+        if lskin.is_file() {
+            match std::fs::read(&lskin) {
+                Ok(b) => {
+                    let (model, dim) = (
+                        crate::util::skin_model_detect(&b),
+                        image::ImageReader::new(std::io::Cursor::new(&b))
+                            .with_guessed_format().ok()
+                            .and_then(|r| r.decode().ok())
+                            .map(|i| { let d = i.to_rgba8().dimensions(); format!("{}x{}", d.0, d.1) }),
+                    );
+                    match model {
+                        Some(m) => say(core, &format!("OK: local skin override active ({} png, {} arms{})",
+                            dim.as_deref().unwrap_or("?"), m,
+                            if cfg_model.is_empty() { String::new() } else { format!(", forced by the Model selector to {}", cfg_model) })),
+                        None => say(core, "WARN: local skin override is active, but the png layout is unusual — the arms model cannot be detected, profile will say 'standard'"),
+                    }
+                }
+                Err(e) => { say(core, &format!("FAIL: local skin override is set but unreadable: {}", e)); ok_all = false; }
+            }
+        }
         // 3) engine client patch state + port
         let client_bin = { core.lock().unwrap().paths.client_bin.clone() };
         match std::fs::read(&client_bin) {
@@ -587,7 +638,10 @@ fn job_apply_skin(core: &SharedCore, net: &crate::net::Net, mode: u8, value: &st
         say(core, "Failed to save the skin"); return;
     }
     if crate::util::write_file(&dest, out.get_ref()) {
-        say(core, &format!("Skin applied {} — it activates on the next game launch", note));
+        // v5.3.2: the engine takes the arm model from the profile metadata, so
+        // the auto-detected model is what makes the applied png render right
+        let model = crate::util::skin_model_detect(out.get_ref()).unwrap_or("standard");
+        say(core, &format!("Skin applied {} ({} arms model) — it activates on the next game launch", note, model));
         let mut c = core.lock().unwrap();
         c.refresh_skin();
     }
