@@ -14,10 +14,20 @@ pub struct Config {
     // v5.2.0: Java-клиент (MC 26.3 + Fabric Loader + HorizonCore) вместо Rust-движка Horizon.
     // По умолчанию выключен — прежний путь (движок) не ломается у существующих пользователей.
     #[serde(default)] pub java_client: bool,
+    // v5.3.0: выбранная версия Minecraft (piston-meta id, например "26.3", "1.7.10", "1.20.1").
+    // Пусто/26.3 = дефолт Java-клиента HorizonCore. Старые версии всегда идут через Java-путь.
+    #[serde(default = "d_mcver")] pub mc_version: String,
+    // v5.3.0: адрес своего horizon-relay ("host:3567"). Пусто = туннель выключен,
+    // инвайт строится по IP хоста (для интернета нужен проброс порта).
+    #[serde(default)] pub relay_addr: String,
+    // v5.3.0: авто-инвайт при «Открыть для сети» (детект порта, invite.json, строка в логе лаунчера).
+    #[serde(default = "d_true")] pub lan_invite: bool,
 }
 fn d_w() -> u32 { 1000 }
 fn d_h() -> u32 { 640 }
 fn d_mem() -> u32 { 4096 }
+fn d_mcver() -> String { String::new() }
+fn d_true() -> bool { true }
 
 impl Default for Config {
     fn default() -> Self {
@@ -26,6 +36,9 @@ impl Default for Config {
             width: d_w(), height: d_h(), fullscreen: false,
             memory_mb: d_mem(), java_home_override: String::new(),
             java_client: false,
+            mc_version: String::new(),
+            relay_addr: String::new(),
+            lan_invite: true,
         }
     }
 }
