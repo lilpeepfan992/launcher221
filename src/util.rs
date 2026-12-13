@@ -124,24 +124,6 @@ pub fn offline_uuid(name: &str) -> String {
     format!("{}-{}-{}-{}-{}", &hx[0..8], &hx[8..12], &hx[12..16], &hx[16..20], &hx[20..32])
 }
 
-/// v5.3.2: detect the skin model ("slim"/"standard") from the png pixels.
-/// The engine renders arms from the profile's `metadata.model`, never from the
-/// png shape — a slim-format png applied as a local skin without a matching
-/// metadata model shows Steve arms. Heuristic (the same one ely.by and most
-/// launchers use): in a 64x64 skin the top-left corner pixel of the arm tower
-/// at (54,20) is OPAQUE on slim skins and transparent on classic ones.
-/// Legacy 64x32 skins are always "standard"; HD skins scale the probe point.
-pub fn skin_model_detect(png_bytes: &[u8]) -> Option<&'static str> {
-    let img = image::load_from_memory(png_bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 64 && h == 32 { return Some("standard"); } // legacy layout
-    if h != w || (w != 64 && w != 128) { return None; } // unknown layout
-    let s = (w / 64) as u32; // 1 for 64x64, 2 for 128x128
-    let px = rgba.get_pixel(54 * s, 20 * s);
-    Some(if px.0[3] > 0 { "slim" } else { "standard" })
-}
-
 /// Base64 decode (standard alphabet, padding optional) — used by the embedded
 /// HorizonCore jar module and ely.by texture payloads.
 pub fn b64_decode(s: &str) -> Vec<u8> {
@@ -204,6 +186,24 @@ pub fn open_in_browser_or_folder(p: &str) {
         let ok = std::process::Command::new("xdg-open").arg(p).spawn().is_ok();
         if !ok { let _ = std::process::Command::new("open").arg(p).spawn(); }
     }
+}
+
+/// v5.3.2: detect the skin model ("slim"/"standard") from the png pixels.
+/// The engine renders arms from the profile's `metadata.model`, never from the
+/// png shape — a slim-format png applied as a local skin without a matching
+/// metadata model shows Steve arms. Heuristic (the same one ely.by and most
+/// launchers use): in a 64x64 skin the top-left corner pixel of the arm tower
+/// at (54,20) is OPAQUE on slim skins and transparent on classic ones.
+/// Legacy 64x32 skins are always "standard"; HD skins scale the probe point.
+pub fn skin_model_detect(png_bytes: &[u8]) -> Option<&'static str> {
+    let img = image::load_from_memory(png_bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 64 && h == 32 { return Some("standard"); } // legacy layout
+    if h != w || (w != 64 && w != 128) { return None; } // unknown layout
+    let s = (w / 64) as u32; // 1 for 64x64, 2 for 128x128
+    let px = rgba.get_pixel(54 * s, 20 * s);
+    Some(if px.0[3] > 0 { "slim" } else { "standard" })
 }
 
 // -------------------------------------------------------------- tests (v5.3.2)
