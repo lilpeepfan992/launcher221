@@ -40,6 +40,7 @@ pub struct Snap {
     pub cfg: crate::config::Config,
     pub log_tail: Vec<String>,
     pub skin: Option<(Vec<u8>, usize, usize)>,
+    pub skin_full: Option<(Vec<u8>, usize, usize)>, // v5.3.2: whole skin for the preview
     pub skin_for: String,
     pub pages: [CatalogPage; 4],
     pub icon_pixels: std::collections::HashMap<String, (Vec<u8>, [usize; 2])>,
@@ -59,7 +60,7 @@ pub fn snapshot(core: &SharedCore) -> Snap {
         busy: c.busy, game_running: c.game_running, game_exit: c.game_exit.clone(),
         cfg: c.cfg.clone(),
         log_tail: c.log_tail(200),
-        skin: c.skin_rgba.clone(), skin_for: c.skin_for.clone(),
+        skin: c.skin_rgba.clone(), skin_full: c.skin_full_rgba.clone(), skin_for: c.skin_for.clone(),
         pages: [c.pages[0].clone(), c.pages[1].clone(), c.pages[2].clone(), c.pages[3].clone()],
         icon_pixels: c.icon_pixels.clone(), icon_failed: c.icon_failed.clone(),
         data_dir: c.paths.data.clone(),
@@ -73,6 +74,10 @@ pub fn snapshot(core: &SharedCore) -> Snap {
 
 #[derive(Clone)]
 enum SkinSource { Url(String), Path(String), ElyNick(String) }
+
+/// v5.3.2: FilePicker kind sentinel for the skin Browse button (catalog tabs
+/// use 0..3; picking a png for the skin must NOT trigger InstallLocal).
+const SKIN_PICK: usize = 7;
 
 #[derive(Clone)]
 enum Action {
@@ -96,6 +101,7 @@ enum Action {
     ApplySkin(SkinSource),
     ClearSkin,
     SkinCheck,
+    SetSkinModel(String), // v5.3.2: "" = auto-detect from the png, "standard", "slim"
     Reinstall,
     Probe,
     Dice(CatalogKind),      // 🎲 dice — random item from the section (v5.1.8)
@@ -114,13 +120,16 @@ struct FilePicker {
 
 impl FilePicker {
     const FILTER_ALL: &[&str] = &["zip", "hmod", "hshader", "jar"];
+    const FILTER_PNG: &[&str] = &["png"]; // v5.3.2: skin picker
 
     fn new(kind: usize) -> Self {
         let dir = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("/"));
-        let mut p = FilePicker { kind, dir, entries: vec![], filter: FilePicker::FILTER_ALL, selected: None };
+        // kind 7 = the Skin panel's "Browse..." — only png files make sense there
+        let filter = if kind == SKIN_PICK { FilePicker::FILTER_PNG } else { FilePicker::FILTER_ALL };
+        let mut p = FilePicker { kind, dir, entries: vec![], filter, selected: None };
         p.rescan();
         p
     }
@@ -268,6 +277,30 @@ impl App {
         }
     }
 
+    /// v5.3.2: the whole active skin, pixel-perfect upscaled, in the Skin panel.
+    /// Keeps the texture aspect (64x64 -> 96x96, 64x32 -> 96x48). Same texture
+    /// upload pattern as draw_avatar (per-frame load_texture; egui dedupes).
+    fn draw_skin_preview(&mut self, ui: &mut egui::Ui, s: &Snap, height: f32) {
+        if let Some((rgba, w, h)) = &s.skin_full {
+            if *w > 0 && *h > 0 {
+                let tex = ui.ctx().load_texture("skin_preview",
+                    egui::ColorImage::from_rgba_unmultiplied([*w, *h], rgba),
+                    egui::TextureOptions::NEAREST);
+                let scale = height / *h as f32;
+                let size = Vec2::new((*w as f32 * scale).max(1.0), height);
+                ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
+                return;
+            }
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(height), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4.0_f32, COL_CARD);
+        if let Some(t) = self.tex.get("creeper") {
+            ui.painter().image(t.id(), rect,
+                egui::Rect::from_min_max(egui::pos2(0.0_f32, 0.0_f32), egui::pos2(1.0_f32, 1.0_f32)),
+                COL_TEXT_DIM.linear_multiply(0.8_f32));
+        }
+    }
+
     fn draw_avatar(&mut self, ui: &mut egui::Ui, s: &Snap, px: f32) {
         if let Some((rgba, w, h)) = &s.skin {
             if *w > 0 && *h > 0 {
@@ -407,8 +440,14 @@ impl eframe::App for App {
             self.ui_file_picker(ctx, &mut picked);
         }
         if let Some((kind, path)) = picked {
-            self.local_path[kind] = path.to_string_lossy().into_owned();
-            actions.push(Action::InstallLocal(path));
+            if kind == SKIN_PICK {
+                // v5.3.2: a png chosen for the skin — apply it, don't install
+                self.skin_path_field = path.to_string_lossy().into_owned();
+                actions.push(Action::ApplySkin(SkinSource::Path(self.skin_path_field.clone())));
+            } else {
+                self.local_path[kind] = path.to_string_lossy().into_owned();
+                actions.push(Action::InstallLocal(path));
+            }
         }
 
         // ---------------- run queued actions (no locks held here)
@@ -507,6 +546,14 @@ impl App {
                 }
             }
             Action::SkinCheck => run_job(self.core.clone(), self.net.clone(), self.echo, Job::SkinCheck),
+            Action::SetSkinModel(v) => {
+                if let Ok(mut c) = self.core.lock() {
+                    c.cfg.skin_model = v.clone(); c.save_cfg();
+                    let msg = if v.is_empty() { "Skin arms model: auto-detect from the png (next game launch)".to_string() }
+                              else { format!("Skin arms model: {} (next game launch)", v) };
+                    c.say(&msg);
+                }
+            }
             Action::Dice(kind) => run_job(self.core.clone(), self.net.clone(), self.echo, Job::RandomPick(kind)),
             Action::ClearDice(kind) => { if let Ok(mut c) = self.core.lock() { c.pages[kind.idx()].random_pick = None; } }
             Action::Reinstall => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Reinstall),
@@ -667,6 +714,35 @@ impl App {
         ui.separator();
         // skin
         ui.label(RichText::new("Skin").strong());
+        // v5.3.2: live preview of the whole active skin + what is actually active
+        ui.horizontal(|ui| {
+            self.draw_skin_preview(ui, s, 96.0_f32);
+            ui.vertical(|ui| {
+                if !s.skin_for.is_empty() {
+                    ui.label(RichText::new(format!("Active: {}", s.skin_for)).small().color(COL_ACCENT));
+                } else {
+                    ui.label(RichText::new("No skin yet — apply one below (it shows in game after the next launch)").small().color(COL_TEXT_DIM));
+                }
+                // arms model: the engine reads it from the profile metadata, so
+                // a slim png needs a matching model, not just the right png
+                let cur = s.cfg.skin_model.clone();
+                let mut auto_v = cur.clone();
+                let label = match cur.as_str() {
+                    "slim" => "Model: Slim (Alex)",
+                    "standard" => "Model: Standard (Steve)",
+                    _ => "Model: Auto (from the png)",
+                };
+                egui::ComboBox::from_id_salt("skin_model_sel")
+                    .selected_text(label).width(190.0_f32)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut auto_v, String::new(), "Auto (from the png)");
+                        ui.selectable_value(&mut auto_v, "standard".to_string(), "Standard (Steve)");
+                        ui.selectable_value(&mut auto_v, "slim".to_string(), "Slim (Alex)");
+                    });
+                if auto_v != cur { actions.push(Action::SetSkinModel(auto_v)); }
+                ui.label(RichText::new("Auto detects slim arms from the skin pixels (opaque probe point). Restart the game to see the change.").small().color(COL_TEXT_DIM));
+            });
+        });
         ui.horizontal(|ui| {
             let mut url = self.skin_url_field.clone();
             let r = ui.add(egui::TextEdit::singleline(&mut url)
@@ -702,6 +778,10 @@ impl App {
             }
             if s.local_skin && ui.small_button("Reset to ely.by skin").clicked() {
                 actions.push(Action::ClearSkin);
+            }
+            // v5.3.2: png file picker instead of typing the path by hand
+            if ui.small_button("Browse...").clicked() {
+                actions.push(Action::PickFile { kind: SKIN_PICK });
             }
             if ui.small_button("ely.by skins").clicked() {
                 actions.push(Action::OpenUrl(crate::ely::SKIN_PAGE_URL.to_string()));
