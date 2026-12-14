@@ -15,6 +15,7 @@
 //               and ely.by/storage — both hosts serve the identical file).
 
 use crate::core::Core;
+use crate::skinsrv::TEMPLATE_PAD;
 
 /// Minimal base64 decoder (skinsrv::b64decode is private; this test module
 /// only needs to unwrap the "textures" property value).
@@ -28,8 +29,8 @@ fn b64decode(s: &str) -> Vec<u8> {
             b'A'..=b'Z' => (ch - b'A') as u32,
             b'a'..=b'z' => (ch - b'a' + 26) as u32,
             b'0'..=b'9' => (ch - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
+            '+' => 62,
+            '/' => 63,
             _ => continue, // skips '=', '\n', whitespace
         };
         val = (val << 6) | v;
@@ -91,7 +92,7 @@ fn ely_by_skin_lilpeepfan_not_default() {
     let prof = net.http_get(&format!("{}/profileByName/lilpeepfan-", b)).unwrap();
     let u = b64get(&prof).pointer("/textures/SKIN/url").and_then(|v| v.as_str())
         .expect("byName profile must carry SKIN").to_string();
-    assert!(u.starts_with(&format!("http://127.0.0.1:{}/texture/", srv.port)),
+    assert!(u.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)),
             "byName SKIN not rewritten: {}", u);
     let png = net.http_get(&u).unwrap();
     assert_eq!(crate::util::sha256_bytes(&png), golden, "byName texture != ely.by skin");
@@ -100,7 +101,7 @@ fn ely_by_skin_lilpeepfan_not_default() {
     let prof2 = net.http_get(&format!("{}/profile/ed85d6703ddd4533a6e22101b45bf5f0", b)).unwrap();
     let u2 = b64get(&prof2).pointer("/textures/SKIN/url").and_then(|v| v.as_str())
         .expect("byId profile must carry SKIN").to_string();
-    assert!(u2.starts_with(&format!("http://127.0.0.1:{}/texture/", srv.port)),
+    assert!(u2.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)),
             "byId SKIN not rewritten: {}", u2);
     let png2 = net.http_get(&u2).unwrap();
     assert_eq!(crate::util::sha256_bytes(&png2), golden, "byId texture != ely.by skin");
@@ -116,10 +117,27 @@ fn ely_by_skin_lilpeepfan_not_default() {
     let own = net.http_get(&format!("{}/minecraft/profile", b)).unwrap();
     let u3 = b64get(&own).pointer("/textures/SKIN/url").and_then(|v| v.as_str())
         .expect("own profile must carry SKIN for a known ely.by nickname").to_string();
-    assert!(u3.starts_with(&format!("http://127.0.0.1:{}/texture/", srv.port)),
+    assert!(u3.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)),
             "own SKIN not rewritten: {}", u3);
     let png3 = net.http_get(&u3).unwrap();
     assert_eq!(crate::util::sha256_bytes(&png3), golden, "own-profile texture != ely.by skin");
+
+    // 4) v5.3.5: the NEW minecraftservices profile shape the engine actually
+    //    reads ("Own profile" thread -> services_profile_textures): top-level
+    //    skins[] with the template-prefixed url + variant, capes[] present.
+    let own_j: serde_json::Value = serde_json::from_slice(&own).unwrap();
+    let skin_entry = own_j.pointer("/skins/0").expect("own profile must carry skins[0]");
+    assert_eq!(skin_entry.get("state").and_then(|v| v.as_str()), Some("ACTIVE"),
+               "skins[0].state must be ACTIVE");
+    let nu = skin_entry.get("url").and_then(|v| v.as_str())
+        .expect("skins[0].url missing").to_string();
+    assert!(nu.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)),
+            "skins[0].url must carry the patched-template prefix: {}", nu);
+    let variant = skin_entry.get("variant").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(variant == "slim" || variant == "classic", "bad variant: {}", variant);
+    let png4 = net.http_get(&nu).unwrap();
+    assert_eq!(crate::util::sha256_bytes(&png4), golden, "skins[0].url texture != ely.by skin");
+    assert!(own_j.get("capes").map(|c| c.is_array()).unwrap_or(false), "capes array missing");
 
     let _ = std::fs::remove_dir_all(&base);
     eprintln!("LILPEEPFAN SKIN OK: {} bytes, sha {} — pink-hair ely.by skin through all paths",
