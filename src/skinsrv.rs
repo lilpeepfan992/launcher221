@@ -97,7 +97,7 @@ fn serve(listener: TcpListener, core: SharedCore) {
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs()).unwrap_or(0),
-                        method, path, status);
+                        method, log_path(&path), status);
                     let _ = std::fs::OpenOptions::new()
                         .create(true).append(true)
                         .open(c.paths.logs_dir.join("skinsrv.log"))
@@ -119,7 +119,49 @@ fn find_hdr_end(req: &[u8]) -> Option<usize> {
     (0..req.len().saturating_sub(3)).find(|&i| &req[i..i + 4] == b"\r\n\r\n")
 }
 
+/// v5.3.3: canonical path FOR THE LOG ONLY. The engine pads some endpoint
+/// paths with junk ("/minecraft/profileaaaaaaaaaaa" — live) and the raw path
+/// used to be written to skinsrv.log verbatim, where it reads like a
+/// corrupted request. Routing is prefix-tolerant (see route()); the log now
+/// collapses known padded endpoints to their canonical form. Parameterized
+/// routes keep their first segment, query strings are always preserved.
+fn log_path(raw: &str) -> String {
+    let (p, q) = match raw.split_once('?') {
+        Some((a, b)) => (a.to_string(), format!("?{}", b)),
+        None => (raw.to_string(), String::new()),
+    };
+    const FIXED: [&str; 17] = [
+        "/minecraft/profile", "/minecraft/client", "/publickeys",
+        "/player/certificates", "/player/attributes", "/player/report",
+        "/privacy/profile/keys", "/privacy/blocklist", "/session/join",
+        "/session/hasJoined", "/profilesByName", "/presence", "/friends",
+        "/events", "/loginXbox", "/signaling/config", "/telemetry",
+    ];
+    for f in FIXED {
+        if let Some(rest) = p.strip_prefix(f) {
+            // collapse ONLY append-padding ("aaaaaaaaaaa"); a longer real
+            // path (/telemetry/v1/live) is kept verbatim
+            if rest.is_empty() || !rest.contains('/') {
+                return format!("{}{}", f, q);
+            }
+        }
+    }
+    for seg in ["/profile/", "/profileByName/"] {
+        if let Some(rest) = p.strip_prefix(seg) {
+            let id = rest.split('/').next().unwrap_or("");
+            return format!("{}{}{}", seg, id, q);
+        }
+    }
+    format!("{}{}", p, q)
+}
+
 fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) -> (&'static str, &'static str, Vec<u8>) {
+    // v5.3.3: the engine pads endpoint paths with junk — v5.1.5 documented it
+    // for /minecraft/client, and skinsrv.log caught it live on
+    // /minecraft/profile ("/minecraft/profileaaaaaaaaaaa"). EVERY volatile
+    // route below matches by PREFIX: a padded /player/certificates that fell
+    // through to the discovery catch-all would hand the engine a discovery
+    // document where it unwraps a key pair — the v5.1.6 crash class.
     if path.starts_with("/minecraft/profile") {
         return own_profile(core);
     }
@@ -132,10 +174,10 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     // return a real, self-consistent key chain (see msakeys.rs): the engine
     // gets its key pair, chat signs locally, nothing is unwrapped into a
     // panic, and no Microsoft server is contacted.
-    if path == "/publickeys" {
+    if path.starts_with("/publickeys") {
         return ("200 OK", "application/json", crate::msakeys::publickeys_json());
     }
-    if path == "/player/certificates" || path == "/privacy/profile/keys" {
+    if path.starts_with("/player/certificates") || path.starts_with("/privacy/profile/keys") {
         let me = snapshot_me(core);
         return ("200 OK", "application/json",
                 crate::msakeys::certificates_json(&me.uuid));
@@ -149,7 +191,7 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     // (bool), /banStatus/bannedScopes/MULTIPLAYER (BanDetails) and
     // /profileActions from the ATTRIBUTES body. Without "privileges" the
     // Multiplayer and Realms buttons stay greyed out.
-    if path == "/player/attributes" {
+    if path.starts_with("/player/attributes") {
         return ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
             "pageVersion": "v2",
             "saltingKeyVersion": 1,
@@ -175,10 +217,10 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     // to verify username"). Both endpoints now answer locally: pirate
     // (offline) players can join invite-code worlds, no Mojang/ely.by round
     // trip, no license check.
-    if path == "/session/join" {
+    if path.starts_with("/session/join") {
         return ("204 No Content", "application/json", Vec::new());
     }
-    if path == "/session/hasJoined" {
+    if path.starts_with("/session/hasJoined") {
         // GET .../hasJoined?username=<name>&serverId=<hash> — vanilla returns
         // the full profile on success and 204 when the player never joined.
         // We always answer success with the offline UUID of that name.
@@ -206,7 +248,7 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
         }
         return ("200 OK", "application/json", b"{}".to_vec());
     }
-    if path == "/presence" || path == "/player/report" {
+    if path.starts_with("/presence") || path.starts_with("/player/report") {
         return ("200 OK", "application/json", b"{}".to_vec());
     }
     // v5.1.9: the engine's own live-count telemetry (HORIZON_TELEMETRY_URL
@@ -218,28 +260,28 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     }
     // v5.1.5: friends / blocklist / telemetry / xbox-login stubs (discovery
     // group "player" + "authentication" point here; nothing leaks to MS).
-    if path == "/friends" {
+    if path.starts_with("/friends") {
         return if method == "POST" {
             ("200 OK", "application/json", b"{}".to_vec())
         } else {
             ("200 OK", "application/json", b"{\"friends\":[]}".to_vec())
         };
     }
-    if path == "/privacy/blocklist" {
+    if path.starts_with("/privacy/blocklist") {
         return ("200 OK", "application/json", b"[]".to_vec());
     }
-    if path == "/events" {
+    if path.starts_with("/events") {
         return ("204 No Content", "application/json", Vec::new());
     }
-    if path == "/loginXbox" {
+    if path.starts_with("/loginXbox") {
         return ("401 Unauthorized", "application/json", b"{}".to_vec());
     }
-    if path == "/signaling/config" {
+    if path.starts_with("/signaling/config") {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     }
     // v5.1.5: profiles.getManyByName — the engine resolves several friends at
     // once through the discovery "profiles" group (api.mojang.com shape).
-    if path == "/profilesByName" {
+    if path.starts_with("/profilesByName") {
         if method == "POST" { return profiles_many(core, body); }
         return ("200 OK", "application/json", b"[]".to_vec());
     }
@@ -753,6 +795,12 @@ fn own_profile(core: &SharedCore) -> (&'static str, &'static str, Vec<u8>) {
 /// (textures rewritten through the local proxy so the engine can fetch them).
 fn profile_by_id(core: &SharedCore, uuid: String) -> (&'static str, &'static str, Vec<u8>) {
     let uuid = uuid.trim_matches('/').replace('-', "").to_lowercase();
+    // v5.3.3: padding defense — 'a' is a hex digit, so a padded uuid
+    // ("…f0aaaaaaaaaaa") still looks plausible and used to be forwarded to
+    // ely.by verbatim (404 -> stale-cache fallback). The real id is always
+    // the FIRST 32 hex chars — the engine only ever appends padding.
+    let hex: String = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let uuid = if hex.len() >= 32 { hex[..32].to_string() } else { hex };
     let me = snapshot_me(core);
     if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
         let net = crate::net::Net::skin();
@@ -1260,5 +1308,151 @@ mod texture_ttl_tests {
         assert_eq!(cache_skin_bytes(&core, &net, url), None);
         assert!(textures_cache_dir(&core).join(format!("miss-{}", cache_key(url))).is_file());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// v5.3.3: the engine pads endpoint paths with junk — "/minecraft/profileaaa…"
+// was caught live in skinsrv.log (v5.1.5 documented the same for
+// /minecraft/client). Every volatile route must answer by PREFIX: a padded
+// /player/certificates falling through to the discovery catch-all hands the
+// engine a discovery document where it unwraps a key pair — the v5.1.6
+// crash class ("Failed to retrieve profile key pair"). And the raw padded
+// path used to land in skinsrv.log verbatim, where it reads like a
+// corrupted request — exactly what the user reported.
+#[cfg(test)]
+mod padded_path_tests {
+    use super::*;
+    use crate::core::Core;
+
+    const PAD: &str = "aaaaaaaaaaa"; // the exact padding seen in the wild
+
+    fn fresh_core() -> (crate::core::SharedCore, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "l21-pad-{}-{}", std::process::id(),
+            std::time::SystemTime::now().elapsed().unwrap_or_default().as_nanos()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core: crate::core::SharedCore = std::sync::Arc::new(std::sync::Mutex::new(
+            Core::new(paths, false)));
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "offline".into(),
+                name: "TestPlayer21".into(),
+                uuid: crate::util::offline_uuid("TestPlayer21"),
+                access_token: String::new(),
+                skin_url: String::new(),
+                skin_model: String::new(),
+                logged: true,
+            });
+            c.save_session();
+        }
+        (core, base)
+    }
+
+    #[test]
+    fn padded_own_profile_returns_profile_not_discovery() {
+        let (core, base) = fresh_core();
+        let (st, ct, body) = route(&core, &format!("/minecraft/profile{}", PAD),
+                                   "GET", b"", "");
+        assert_eq!(st, "200 OK");
+        assert_eq!(ct, "application/json");
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(j.get("id").is_some() && j.get("name").is_some(),
+                "padded /minecraft/profile must answer a profile, got: {}", j);
+        assert!(j.get("discovery").is_none(),
+                "the discovery catch-all leaked through the own-profile route");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn padded_key_endpoints_return_key_material() {
+        let (core, base) = fresh_core();
+        // padded POST /player/certificates — the v5.1.6 crash class
+        let (st, _, body) = route(&core, &format!("/player/certificates{}", PAD),
+                                  "POST", b"{}", "");
+        assert_eq!(st, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(j["publicKey"].as_str().unwrap_or("").starts_with("-----BEGIN PUBLIC KEY-----"),
+                "padded certificates must carry the PEM public key");
+        assert!(!j["publicKeySignatureV2"].as_str().unwrap_or("").is_empty(),
+                "padded certificates must carry the V2 signature");
+        // padded GET /publickeys
+        let (st2, _, pk) = route(&core, &format!("/publickeys{}", PAD), "GET", b"", "");
+        assert_eq!(st2, "200 OK");
+        let pj: serde_json::Value = serde_json::from_slice(&pk).unwrap();
+        assert!(pj.pointer("/playerCertificateKeys/0/publicKey").is_some(),
+                "padded /publickeys must carry playerCertificateKeys");
+        // the privacy alternate path, padded
+        let (st3, _, alt) = route(&core, &format!("/privacy/profile/keys{}", PAD), "GET", b"", "");
+        assert_eq!(st3, "200 OK");
+        let aj: serde_json::Value = serde_json::from_slice(&alt).unwrap();
+        assert!(aj["publicKey"].as_str().unwrap_or("").starts_with("-----BEGIN PUBLIC KEY-----"),
+                "padded privacy keys must carry the PEM public key");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn padded_attributes_session_discovery_route() {
+        let (core, base) = fresh_core();
+        // padded /player/attributes — real attributes, not discovery
+        let (st, _, body) = route(&core, &format!("/player/attributes{}", PAD), "GET", b"", "");
+        assert_eq!(st, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j.pointer("/privileges/multiplayerServer/enabled").and_then(|v| v.as_bool()),
+                   Some(true), "padded attributes must enable multiplayerServer");
+        // padded POST /session/join — always-success 204, not discovery
+        let (st2, _, _) = route(&core, &format!("/session/join{}", PAD), "POST", b"", "");
+        assert_eq!(st2, "204 No Content", "padded /session/join must stay 204");
+        // padded /minecraft/client — this one IS the discovery catch-all
+        let (st3, _, disc) = route(&core, &format!("/minecraft/client{}", PAD), "GET", b"", "");
+        assert_eq!(st3, "200 OK");
+        let dj: serde_json::Value = serde_json::from_slice(&disc).unwrap();
+        assert!(dj.get("discovery").is_some(), "padded /minecraft/client must answer discovery");
+        // padded /session/hasJoined — offline uuid, no network
+        let raw = format!("/session/hasJoined{}?username=Tester21", PAD);
+        let (st4, _, hj) = route(&core, "/session/hasJoinedaaaaaaaa", "GET", b"", &raw);
+        assert_eq!(st4, "200 OK");
+        let hjj: serde_json::Value = serde_json::from_slice(&hj).unwrap();
+        assert_eq!(hjj["name"].as_str(), Some("Tester21"), "hasJoined must echo the name");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn padded_profile_uuid_is_truncated_to_32_hex() {
+        let (core, base) = fresh_core();
+        let own = {
+            let c = core.lock().unwrap();
+            c.session.as_ref().unwrap().uuid.clone()
+        };
+        let undashed = own.replace('-', "").to_lowercase();
+        for variant in [format!("/profile/{}{}", undashed, PAD),
+                        format!("/profile/{}/", own)] {
+            let raw = variant.clone();
+            let pathq = raw.split('?').next().unwrap().to_string();
+            let (st, _, body) = route(&core, &pathq, "GET", b"", &raw);
+            assert_eq!(st, "200 OK", "variant {} must answer", raw);
+            let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(j["name"].as_str(), Some("TestPlayer21"),
+                       "variant {} must resolve to the session player", raw);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_path_collapses_engine_padding() {
+        // the live case from the user report
+        assert_eq!(log_path("/minecraft/profileaaaaaaaaaaa"), "/minecraft/profile");
+        assert_eq!(log_path("/minecraft/clientzzzzzz"), "/minecraft/client");
+        // parameterized routes keep their id; query strings survive
+        assert_eq!(log_path("/profile/ed85d6703ddd4533a6e22101b45bf5f0?unsigned=false"),
+                   "/profile/ed85d6703ddd4533a6e22101b45bf5f0?unsigned=false");
+        assert_eq!(log_path("/profileByName/lilpeepfan-"),
+                   "/profileByName/lilpeepfan-");
+        // unpadded endpoints unchanged
+        assert_eq!(log_path("/telemetry/v1/live"), "/telemetry/v1/live");
+        assert_eq!(log_path("/publickeys"), "/publickeys");
+        assert_eq!(log_path("/t/zzzdeadbeef00.png"), "/t/zzzdeadbeef00.png");
     }
 }
