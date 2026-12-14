@@ -1,7 +1,47 @@
-launcher21 v5.3.3 — Java Minecraft launcher (Windows x64)
+launcher21 v5.3.5 — Java Minecraft launcher (Windows x64)
 ===========================================================
 
-WHAT'S NEW IN 5.3.3 (hardened local endpoints, clean service log)
+WHAT'S NEW IN 5.3.5 (SKINS ACTUALLY RENDER — the root cause found)
+---------------------------
+1. FIXED: the skin was ALWAYS default in game — since the first version.
+   Root cause (engine disassembly + a live engine run against the local
+   skin service): the engine takes the OWN skin from the profile's NEW
+   minecraftservices shape (top-level "skins": [{state, url, variant}]
+   + "capes") — the classic base64 textures property was never decoded
+   for it. And the url in skins[0] must LITERALLY start with the engine's
+   patched texture template "http://127.0.0.1:<port>/t/" + 15 'z' padding
+   (40 bytes) — the engine bcmp-validates it against the template, and a
+   url without the padding was silently skipped before any download.
+   The profiles now carry skins[]/capes[] with template-prefixed local
+   urls; the engine fetches /t/zzz…<key> and the service strips the 'z's
+   and serves the png (verified live: GET /t/zzz… 200 OK png=446).
+2. skinsrv.log now shows TEXTURE fetches (deduplicated, every non-200) and
+   a "own-skin src=..." state line per own-profile answer — the previously
+   invisible failing step is visible at last.
+3. Self-healing texture cache: every cached skin remembers its origin url;
+   a wiped png is re-downloaded instead of 404ing into the default skin.
+
+WHAT WAS NEW IN 5.3.4 (skin pipeline diagnostics — no more blind spots)
+---------------------------
+1. skinsrv.log finally shows TEXTURE fetches. Texture requests (/t/,
+   /texture/) were excluded from the log since v5.1.9 ("dozens per second
+   would flood it") — which hid exactly the step that makes a skin default:
+   the service answered every profile request 200 OK, but nobody could see
+   whether the engine ever received the png. Texture lines are deduplicated
+   (first fetch per file, every 50th repeat, and EVERY non-200 answer) and
+   carry the png size and the source of the bytes:
+   cache / mojang / own / selfheal / fallback.
+2. Every own-profile answer writes a skin state line into skinsrv.log:
+   "INFO own-skin src=... skin=yes model=slim key=...". src tells where the
+   skin came from (local-override / ely-profile / skinsystem / none). If
+   your skin is default in game — send this log, it now points at the exact
+   stage that failed.
+3. Self-healing texture cache: each cached skin remembers its origin url.
+   If the cached png is missing but the record survives, it is re-downloaded
+   automatically instead of a 404 (which used to leave the default skin
+   until the next profile rebuild).
+
+WHAT WAS NEW IN 5.3.3 (hardened local endpoints, clean service log)
 ---------------------------
 1. data/logs/skinsrv.log no longer shows "corrupted" request paths. The
    game engine pads some endpoint paths with junk — a real line from a
