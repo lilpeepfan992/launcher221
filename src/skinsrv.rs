@@ -145,7 +145,7 @@ fn now_ts() -> u64 {
 }
 
 /// v5.3.4: TEXTURE REQUESTS ARE NOW LOGGED. They used to be excluded entirely
-// ("dozens per second would flood the log") — with the ugly side effect that
+/// ("dozens per second would flood the log") — with the ugly side effect that
 /// a default skin in game looked like "everything is 200 OK" in skinsrv.log,
 /// because the failing step (the engine never got the png) was invisible.
 /// Now: the first fetch of a path is always logged, every 50th repeat, and
