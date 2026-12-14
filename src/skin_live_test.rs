@@ -29,8 +29,8 @@ fn b64decode(s: &str) -> Vec<u8> {
             b'A'..=b'Z' => (ch - b'A') as u32,
             b'a'..=b'z' => (ch - b'a' + 26) as u32,
             b'0'..=b'9' => (ch - b'0' + 52) as u32,
-            '+' => 62,
-            '/' => 63,
+            b'+' => 62,
+            b'/' => 63,
             _ => continue, // skips '=', '\n', whitespace
         };
         val = (val << 6) | v;
