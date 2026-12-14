@@ -1,7 +1,34 @@
-launcher21 v5.3.2 — Java Minecraft launcher (Windows x64)
+launcher21 v5.3.3 — Java Minecraft launcher (Windows x64)
 ===========================================================
 
-WHAT'S NEW IN 5.3.2 (skins)
+WHAT'S NEW IN 5.3.3 (hardened local endpoints, clean service log)
+---------------------------
+1. data/logs/skinsrv.log no longer shows "corrupted" request paths. The
+   game engine pads some endpoint paths with junk — a real line from a
+   user log was GET /minecraft/profileaaaaaaaaaaa ... 200 OK. That request
+   was answered correctly all along (the engine appends the junk, the
+   service matches the real endpoint by prefix); only the LOG looked
+   broken. It now writes the canonical path.
+2. Every volatile endpoint of the local skin/auth service (certificates,
+   public keys, player attributes, session join, friends, blocklist, ...)
+   now matches requests by prefix, the same way /minecraft/profile always
+   did. If a future engine build pads one of THOSE paths, it still gets
+   the correct key material instead of a discovery document it cannot
+   parse (this failure class once crashed the engine with "Failed to
+   retrieve profile key pair").
+3. Player lookup by UUID is padding-safe too: the real id is always the
+   first 32 hex characters — junk appended by the engine is ignored
+   instead of being forwarded to ely.by (which returned nothing and made
+   the profile fall back to the stale cache).
+
+NOTE on the engine log line "Ignoring chat session from <name> due to
+missing Services public key": this is the ENGINE skipping chat signature
+verification for offline / ely.by sessions. The verification key is
+fetched by the engine only when a LAN server is published; chat itself
+works, nothing is broken, and the line cannot be removed from the
+launcher side. It is informational.
+
+WHAT WAS NEW IN 5.3.2 (skins)
 ---------------------------
 1. Skins now update LIVE. Previously a skin (yours or a friend's from
    ely.by) was cached once and served forever — changing the skin on the
