@@ -19,6 +19,12 @@ use std::sync::OnceLock;
 
 const PORTS: [u16; 8] = [26230, 26231, 26232, 26233, 26234, 26235, 26236, 26237];
 
+/// v5.3.5: the engine's texture template is patched in-place by engine_patch
+/// (patch D3/D4) to "http://127.0.0.1:<port>/t/" + 'z' padding up to 40 bytes.
+/// The profile texture urls MUST start with that exact 40-byte string — see
+/// rewrite_skin_urls / textures_value. 15 'z' for the 25-byte base.
+pub(crate) const TEMPLATE_PAD: &str = "zzzzzzzzzzzzzzz";
+
 pub struct SkinSrv {
     pub port: u16,
     pub discovery_url: String,
@@ -707,7 +713,15 @@ fn rewrite_skin_urls(core: &SharedCore, net: &crate::net::Net, tex: &mut Value) 
         let Some(entry) = texobj.get_mut(kind).and_then(|v| v.as_object_mut()) else { continue };
         let orig = entry.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if orig.is_empty() { continue; }
-        let local = |key: &str| serde_json::json!(format!("{}/texture/{}", base, key));
+        // v5.3.5: the local url MUST start with the engine's PATCHED texture
+        // template — "http://127.0.0.1:<port>/t/" + 15 x 'z' (40 bytes total).
+        // Ground truth (engine disassembly + live run): services_profile_textures
+        // builds the download url as BINARY_TEMPLATE + id and VALIDATES the
+        // profile-provided url with bcmp(url, template, 39..40). The padded
+        // 'z's are part of the template, so a url without them NEVER matches
+        // and the texture is silently skipped (default skin). serve_texture
+        // strips the leading 'z's server-side (v5.1.5 behavior, kept).
+        let local = |key: &str| serde_json::json!(format!("{}/t/{}{}", base, TEMPLATE_PAD, key));
         if orig.contains("textures.minecraft.net") {
             // mojang-style: keep the id, but serve it through the proxy
             let id = orig.rsplit('/').next().unwrap_or("").trim_end_matches('/');
@@ -764,7 +778,7 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
     let mut src = "none";
     let skin_obj = if me.use_local_skin {
         src = "local-override";
-        serde_json::json!({ "url": format!("{}/texture/own", base) })
+        serde_json::json!({ "url": format!("{}/t/{}own", base, TEMPLATE_PAD) })
     } else if !me.skin_url.is_empty() {
         src = "ely-profile";
         // wrap into the textures-JSON shape so rewrite_skin_urls can work on it
@@ -780,7 +794,7 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
         match cache_skin_bytes(core, &net2, &url) {
             Some(key) => {
                 src = "skinsystem";
-                serde_json::json!({ "url": format!("{}/texture/{}", base, key) })
+                serde_json::json!({ "url": format!("{}/t/{}{}", base, TEMPLATE_PAD, key) })
             }
             None => {
                 src = "skinsystem-miss";
@@ -826,7 +840,7 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
             let net2 = crate::net::Net::skin();
             let url = format!("https://skinsystem.ely.by/cloaks/{}", crate::util::url_encode(&me.name));
             if let Some(key) = cache_skin_bytes(core, &net2, &url) {
-                tex.insert("CAPE".into(), serde_json::json!({ "url": format!("{}/texture/{}", base, key) }));
+                tex.insert("CAPE".into(), serde_json::json!({ "url": format!("{}/t/{}{}", base, TEMPLATE_PAD, key) }));
             }
         }
     }
@@ -880,18 +894,43 @@ fn privileges_payload() -> serde_json::Value {
     })
 }
 
-fn profile_json(name: &str, uuid: &str, textures_b64: &str) -> Vec<u8> {
+fn profile_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+    // v5.3.5: the profile now carries BOTH formats:
+    //  - the classic sessionserver shape (b64 "textures" property with
+    //    SKIN/CAPE) — kept for compatibility;
+    //  - the NEW minecraftservices profile shape the Horizon engine ACTUALLY
+    //    reads for the own skin: top-level "skins": [{state,url,variant}]
+    //    and "capes": [{state,url}] (ground truth: the "Own profile" thread
+    //    parses exactly these keys via services_profile_textures — the classic
+    //    property was never even decoded for the own skin, which is why the
+    //    skin stayed default in game since v1).
+    let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
     let priv_b64 = b64e(&serde_json::to_vec(&privileges_payload()).unwrap_or_default());
+    let skin_url = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
+    let variant = match tex.pointer("/textures/SKIN/metadata/model").and_then(|v| v.as_str()) {
+        Some("slim") => "slim",
+        _ => "classic",
+    };
+    let cape_url = tex.pointer("/textures/CAPE/url").and_then(|v| v.as_str()).unwrap_or("");
+    let empty: Vec<Value> = Vec::new();
+    let skins: Vec<Value> = if skin_url.is_empty() { empty.clone() } else { serde_json::from_value(serde_json::json!([
+        { "state": "ACTIVE", "url": skin_url, "variant": variant }
+    ])).unwrap_or_default() };
+    let capes: Vec<Value> = if cape_url.is_empty() { empty } else { serde_json::from_value(serde_json::json!([
+        { "state": "ACTIVE", "url": cape_url }
+    ])).unwrap_or_default() };
     let j = serde_json::json!({
         "id": dashed(uuid),
         "name": name,
         "properties": [
-            {"name": "textures", "value": textures_b64},
+            {"name": "textures", "value": tex_b64},
             {"name": "privileges", "value": priv_b64}
         ],
         "privileges": privileges_scopes(),
         "banStatus": { "bannedScopes": {} },
-        "profileActions": []
+        "profileActions": [],
+        "skins": skins,
+        "capes": capes
     });
     serde_json::to_vec(&j).unwrap_or_default()
 }
@@ -913,8 +952,7 @@ fn own_profile(core: &SharedCore) -> (&'static str, &'static str, Vec<u8>) {
     }
     let net = crate::net::Net::skin();
     let t = textures_value(&me, core, &net);
-    let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
-    ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64))
+    ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t))
 }
 
 /// Any player profile by UUID: current player => local skin; others => ely.by
@@ -931,8 +969,7 @@ fn profile_by_id(core: &SharedCore, uuid: String) -> (&'static str, &'static str
     if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
         let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
-        let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
-        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
+        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t));
     }
     // other players: live ely.by lookup, SKIN url rewritten to the local proxy
     fetch_ely_profile(core, &uuid)
@@ -946,8 +983,7 @@ fn profile_by_name_route(core: &SharedCore, name: String) -> (&'static str, &'st
     if me.has_session && name.eq_ignore_ascii_case(&me.name) {
         let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
-        let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
-        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
+        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t));
     }
     let uuid = match cached_name_id(core, &name) {
         Some(u) => Some(u),
@@ -960,8 +996,7 @@ fn profile_by_name_route(core: &SharedCore, name: String) -> (&'static str, &'st
         if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
             let net = crate::net::Net::skin();
             let t = textures_value(&me, core, &net);
-            let b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
-            return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &b64));
+            return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t));
         }
         return fetch_ely_profile(core, &uuid);
     }
@@ -1001,12 +1036,11 @@ fn skinsystem_profile(core: &SharedCore, name: &str) -> (&'static str, &'static 
     if tex2.pointer("/SKIN").is_none() {
         return ("404 Not Found", "application/json", b"{}".to_vec());
     }
-    let b64 = b64e(serde_json::to_string(&tex2).unwrap_or_default().as_bytes());
     let id = j.get("id").and_then(|v| v.as_str())
         .map(|s| s.replace('-', "").to_lowercase())
         .filter(|s| s.len() == 32)
         .unwrap_or_else(|| crate::util::offline_uuid(name).replace('-', "").to_lowercase());
-    ("200 OK", "application/json", profile_json(name, &id, &b64))
+    ("200 OK", "application/json", profile_json(name, &id, &tex2))
 }
 
 /// POST /profilesByName — discovery profiles.getManyByName. Body is a JSON
@@ -1041,22 +1075,22 @@ fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static s
         if let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&body) {
             let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let id = j.get("id").and_then(|v| v.as_str()).unwrap_or(uuid).to_string();
+            let mut tex = serde_json::Value::Null;
             if let Some(props) = j.get_mut("properties").and_then(|v| v.as_array_mut()) {
                 for pr in props.iter_mut() {
                     if pr.get("name").and_then(|v| v.as_str()) != Some("textures") { continue; }
                     let Some(val) = pr.get("value").and_then(|v| v.as_str()) else { continue };
                     let decoded = b64decode(val);
-                    let Ok(mut tex) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
-                    rewrite_skin_urls(core, &net, &mut tex);
-                    let new_b64 = b64e(serde_json::to_string(&tex).unwrap_or_default().as_bytes());
+                    let Ok(mut t) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
+                    rewrite_skin_urls(core, &net, &mut t);
+                    let new_b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
                     // replace the property with the unsigned rewritten value
                     *pr = serde_json::json!({ "name": "textures", "value": new_b64 });
+                    tex = t;
                 }
             }
             if !name.is_empty() {
-                let out = profile_json(&name, &id,
-                    j.get("properties").and_then(|p| p.get(0))
-                        .and_then(|p| p.get("value")).and_then(|v| v.as_str()).unwrap_or(""));
+                let out = profile_json(&name, &id, &tex);
                 cache_profile(core, &id, &name, &out);
                 return ("200 OK", "application/json", out);
             }
@@ -1131,7 +1165,7 @@ mod tests {
         let t2 = b64get(&prof);
         let u2 = t2.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap().to_string();
         eprintln!("byName skin url: {}", u2);
-        assert!(u2.starts_with(&format!("http://127.0.0.1:{}/texture/", srv.port)), "byName skin not rewritten");
+        assert!(u2.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)), "byName skin not rewritten");
         let png2 = net.http_get(&u2).unwrap();
         assert!(png2.starts_with(&[0x89, b'P', b'N', b'G']), "byName skin png not served");
 
@@ -1142,7 +1176,7 @@ mod tests {
         let u3 = t3.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap().to_string();
         eprintln!("byId skin url: {} (name {})", u3, j["name"]);
         let _ = j;
-        assert!(u3.starts_with(&format!("http://127.0.0.1:{}/texture/", srv.port)), "byId skin not rewritten");
+        assert!(u3.starts_with(&format!("http://127.0.0.1:{}/t/{}", srv.port, TEMPLATE_PAD)), "byId skin not rewritten");
         let png3 = net.http_get(&u3).unwrap();
         assert!(png3.starts_with(&[0x89, b'P', b'N', b'G']), "byId skin png not served");
 
@@ -1692,6 +1726,44 @@ mod texture_diag_tests {
         // the local("own") fallback url — either way the state line lands
         let log = read_log(&core);
         assert!(log.contains("own-skin src="), "own-skin state line missing: {}", log);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// v5.3.5 MANUAL e2e harness: `cargo test --release own_srv_harness -- --ignored --nocapture`
+// starts the REAL skinsrv and keeps it alive for 15 minutes while the Horizon
+// engine runs against it. Confirms the engine fetches the texture through the
+// template-prefixed skins[] url (see skinsrv.log for "GET /t/zzz... png=...").
+#[cfg(test)]
+mod own_srv_harness {
+    #[test]
+    #[ignore]
+    fn own_srv_harness() {
+        let base = std::env::temp_dir().join(format!("l21-ownharness-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core = std::sync::Arc::new(std::sync::Mutex::new(crate::core::Core::new(paths, false)));
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "offline".into(),
+                name: "lilpeepfan-".into(),
+                uuid: crate::util::offline_uuid("lilpeepfan-"),
+                access_token: "harness-token".into(),
+                skin_url: String::new(),
+                skin_model: String::new(),
+                logged: true,
+            });
+            c.save_session();
+        }
+        let srv = super::start(core.clone()).expect("skinsrv starts");
+        {
+            let mut c = core.lock().unwrap();
+            c.skinsrv_port = srv.port;
+        }
+        eprintln!("HARNESS skinsrv on port {} (session: lilpeepfan-)", srv.port);
+        std::thread::sleep(std::time::Duration::from_secs(900));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
