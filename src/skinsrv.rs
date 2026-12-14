@@ -12,8 +12,10 @@
 //      template lands there, with the 'z' padding stripped)
 use crate::core::SharedCore;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::OnceLock;
 
 const PORTS: [u16; 8] = [26230, 26231, 26232, 26233, 26234, 26235, 26236, 26237];
 
@@ -117,6 +119,53 @@ fn serve(listener: TcpListener, core: SharedCore) {
 /// index of the "\r\n\r\n" header terminator
 fn find_hdr_end(req: &[u8]) -> Option<usize> {
     (0..req.len().saturating_sub(3)).find(|&i| &req[i..i + 4] == b"\r\n\r\n")
+}
+
+// -------------------------------------------------------------- skinsrv.log helpers
+/// Source tag of the last texture answer on THIS thread (one connection per
+/// thread in serve(); set by serve_texture_inner before every return).
+thread_local! {
+    static TEX_SRC: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
+}
+
+/// v5.3.4: shared best-effort line appender for skinsrv.log.
+fn log_line(core: &SharedCore, line: &str) {
+    if let Ok(c) = core.lock() {
+        let _ = std::fs::OpenOptions::new()
+            .create(true).append(true)
+            .open(c.paths.logs_dir.join("skinsrv.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    }
+}
+
+fn now_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// v5.3.4: TEXTURE REQUESTS ARE NOW LOGGED. They used to be excluded entirely
+// ("dozens per second would flood the log") — with the ugly side effect that
+/// a default skin in game looked like "everything is 200 OK" in skinsrv.log,
+/// because the failing step (the engine never got the png) was invisible.
+/// Now: the first fetch of a path is always logged, every 50th repeat, and
+/// EVERY non-200 answer (the smoking gun) — with the png byte count and where
+/// the bytes came from (cache/mojang/own/selfheal/fallback).
+fn log_texture(core: &SharedCore, method: &str, path: &str, status: &str, body_len: usize, src: &str) {
+    static SEEN: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = format!("{} {}", method, path);
+    let hits = {
+        let mut m = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let c = m.entry(key).or_insert(0u32);
+        *c += 1;
+        *c
+    };
+    if hits > 1 && hits % 50 != 0 && status == "200 OK" { return; }
+    let shown: String = path.chars().take(72).collect();
+    let line = format!("{} {} {} {} png={} src={}\n",
+        now_ts(), method, log_path(&shown), status, body_len, src);
+    log_line(core, &line);
 }
 
 /// v5.3.3: canonical path FOR THE LOG ONLY. The engine pads some endpoint
@@ -476,6 +525,9 @@ fn cache_skin_bytes(core: &SharedCore, net: &crate::net::Net, url: &str) -> Opti
     let data = match net.http_get(url) { Ok(d) => d, Err(_) => { let _ = std::fs::write(&miss, b""); return None; } };
     if !data.starts_with(&[0x89, b'P', b'N', b'G']) { let _ = std::fs::write(&miss, b""); return None; }
     crate::util::write_file(&path, &data);
+    // v5.3.4: remember where this texture came from — serve_texture uses the
+    // map to self-heal a wiped png instead of answering 404 (default skin).
+    crate::util::write_file(&textures_cache_dir(core).join(format!("url-{}", key)), url.as_bytes());
     Some(key)
 }
 
@@ -525,7 +577,18 @@ fn cached_name_id(core: &SharedCore, name: &str) -> Option<String> {
 /// template) — extract the last path segment; and an unknown id NEVER 404s:
 /// the own skin (or any cached skin) is served instead, so the engine can
 /// never hang on a failed texture fetch nor show the wrong default model.
+/// v5.3.4: every fetch lands in skinsrv.log (deduplicated, see log_texture)
+/// with the png size and the source of the bytes — a default skin in game can
+/// no longer hide behind "everything is 200 OK".
 fn serve_texture(core: &SharedCore, path: &str) -> (&'static str, &'static str, Vec<u8>) {
+    TEX_SRC.with(|s| s.set("cache"));
+    let out = serve_texture_inner(core, path);
+    log_texture(core, "GET", path, out.0, out.2.len(), TEX_SRC.with(|s| s.get()));
+    out
+}
+
+fn serve_texture_inner(core: &SharedCore, path: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let mark = |s: &'static str| TEX_SRC.with(|c| c.set(s));
     let mut key = path
         .strip_prefix("/texture/").or_else(|| path.strip_prefix("/t/"))
         .unwrap_or("").trim_matches('/').to_string();
@@ -535,20 +598,51 @@ fn serve_texture(core: &SharedCore, path: &str) -> (&'static str, &'static str, 
     else if let Some(p) = key.rfind("/t/") { key = key[p + 3..].to_string(); }
     let key = key.trim_matches('/').trim_end_matches(".png").to_string();
     if key.is_empty() {
+        mark("fallback");
         return texture_fallback(core);
     }
     // own skin (local override selected in the launcher)
     if key == "own" {
         let data = { core.lock().ok().and_then(|c| crate::util::read_file(&c.local_skin)) };
         if let Some(d) = data.filter(|d| !d.is_empty() && d.starts_with(&[0x89, b'P', b'N', b'G'])) {
+            mark("own");
             return ("200 OK", "image/png", d);
         }
+        mark("fallback");
         return texture_fallback(core);
     }
     // cache hit
     if let Some(p) = cache_path(core, &key) {
         if let Some(d) = crate::util::read_file(&p) {
-            if !d.is_empty() { return ("200 OK", "image/png", d); }
+            if !d.is_empty() {
+                mark("cache");
+                return ("200 OK", "image/png", d);
+            }
+        }
+    }
+    // v5.3.4 self-heal: the origin url of every cached texture is recorded
+    // next to the png (url-<key>). If the png is gone (wiped cache, partial
+    // cache dir) but the map survives, re-download it from the recorded host
+    // instead of answering 404 and leaving the player on the default skin
+    // until the next profile rebuild.
+    if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(raw) = crate::util::read_file(&textures_cache_dir(core).join(format!("url-{}", key))) {
+            if let Ok(origin) = String::from_utf8(raw) {
+                let origin = origin.trim().to_string();
+                if origin.starts_with("http") {
+                    let net = crate::net::Net::skin();
+                    if cache_skin_bytes(core, &net, &origin) == Some(key.clone()) {
+                        if let Some(p) = cache_path(core, &key) {
+                            if let Some(d) = crate::util::read_file(&p) {
+                                if !d.is_empty() {
+                                    mark("selfheal");
+                                    return ("200 OK", "image/png", d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     // mojang texture proxy: 64 hex chars = textures.minecraft.net id
@@ -556,11 +650,17 @@ fn serve_texture(core: &SharedCore, path: &str) -> (&'static str, &'static str, 
         let net = crate::net::Net::skin();
         if let Ok(data) = net.http_get(&format!("https://textures.minecraft.net/texture/{}", key)) {
             if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-                if let Some(p) = cache_path(core, &key) { crate::util::write_file(&p, &data); }
+                if let Some(p) = cache_path(core, &key) {
+                    crate::util::write_file(&p, &data);
+                    crate::util::write_file(&textures_cache_dir(core).join(format!("url-{}", key)),
+                        format!("https://textures.minecraft.net/texture/{}", key).as_bytes());
+                }
+                mark("mojang");
                 return ("200 OK", "image/png", data);
             }
         }
     }
+    mark("fallback");
     texture_fallback(core)
 }
 
@@ -658,9 +758,15 @@ fn ely_name_from_skin_host(url: &str) -> Option<String> {
 
 fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
     let base = format!("http://127.0.0.1:{}", me.port);
+    // v5.3.4: track WHICH source filled the own skin — the one-line
+    // "own-skin src=..." entry in skinsrv.log answers "why is my skin
+    // default": src=none means the profile carried no SKIN at all.
+    let mut src = "none";
     let skin_obj = if me.use_local_skin {
+        src = "local-override";
         serde_json::json!({ "url": format!("{}/texture/own", base) })
     } else if !me.skin_url.is_empty() {
+        src = "ely-profile";
         // wrap into the textures-JSON shape so rewrite_skin_urls can work on it
         let mut dummy = serde_json::json!({ "textures": { "SKIN": { "url": me.skin_url } } });
         rewrite_skin_urls(core, net, &mut dummy);
@@ -672,8 +778,14 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
         let net2 = crate::net::Net::skin();
         let url = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&me.name));
         match cache_skin_bytes(core, &net2, &url) {
-            Some(key) => serde_json::json!({ "url": format!("{}/texture/{}", base, key) }),
-            None => serde_json::Value::Null,
+            Some(key) => {
+                src = "skinsystem";
+                serde_json::json!({ "url": format!("{}/texture/{}", base, key) })
+            }
+            None => {
+                src = "skinsystem-miss";
+                serde_json::Value::Null
+            }
         }
     } else {
         serde_json::Value::Null
@@ -717,6 +829,20 @@ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
                 tex.insert("CAPE".into(), serde_json::json!({ "url": format!("{}/texture/{}", base, key) }));
             }
         }
+    }
+    // v5.3.4: the own-skin state line — the "why is my skin default" answer,
+    // right in skinsrv.log next to the requests it explains.
+    {
+        let skin = tex.get("SKIN");
+        let tex_url = skin.and_then(|s| s.get("url")).and_then(|v| v.as_str()).unwrap_or("");
+        let model = skin.and_then(|s| s.pointer("/metadata/model")).and_then(|v| v.as_str()).unwrap_or("-");
+        let key = tex_url.rsplit('/').next().unwrap_or("-");
+        let line = format!("{} INFO own-skin src={} skin={} model={} key={}\n",
+            now_ts(), src,
+            if tex_url.is_empty() { "NO" } else { "yes" },
+            model,
+            if tex_url.is_empty() { "-" } else { key });
+        log_line(core, &line);
     }
     serde_json::json!({
         "timestamp": std::time::SystemTime::now()
@@ -1454,5 +1580,118 @@ mod padded_path_tests {
         assert_eq!(log_path("/telemetry/v1/live"), "/telemetry/v1/live");
         assert_eq!(log_path("/publickeys"), "/publickeys");
         assert_eq!(log_path("/t/zzzdeadbeef00.png"), "/t/zzzdeadbeef00.png");
+    }
+}
+
+// v5.3.4: texture fetches must be VISIBLE in skinsrv.log (the user report was
+// literally "default skin, but the log shows only 200 OK" — the failing step
+// was the invisible texture fetch), and a wiped png must self-heal from the
+// recorded origin url instead of 404ing into the default skin.
+#[cfg(test)]
+mod texture_diag_tests {
+    use super::*;
+    use crate::core::Core;
+
+    fn fresh_core() -> (crate::core::SharedCore, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "l21-texdiag-{}-{}", std::process::id(),
+            std::time::SystemTime::now().elapsed().unwrap_or_default().as_nanos()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core = std::sync::Arc::new(std::sync::Mutex::new(Core::new(paths, false)));
+        (core, base)
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 60, 140, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    /// One-shot HTTP server: every request is answered with `body` as image/png.
+    fn serve_png(body: Vec<u8>) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in l.incoming().flatten() {
+                let b = body.clone();
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                    let mut buf = [0u8; 2048];
+                    let _ = std::io::Read::read(&mut s, &mut buf);
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                    let _ = std::io::Write::write_all(&mut s, hdr.as_bytes());
+                    let _ = std::io::Write::write_all(&mut s, &b);
+                });
+            }
+        });
+        port
+    }
+
+    fn read_log(core: &crate::core::SharedCore) -> String {
+        let p = { core.lock().unwrap().paths.logs_dir.join("skinsrv.log") };
+        std::fs::read_to_string(&p).unwrap_or_default()
+    }
+
+    #[test]
+    fn wiped_texture_self_heals_from_recorded_origin() {
+        let (core, base) = fresh_core();
+        let png = tiny_png();
+        let port = serve_png(png.clone());
+        let origin = format!("http://127.0.0.1:{}/skin.png", port);
+        let key = crate::util::sha256_bytes(origin.as_bytes())[..32].to_string();
+        // simulate a wiped cache dir where only the origin map survived
+        let dir = textures_cache_dir(&core);
+        crate::util::write_file(&dir.join(format!("url-{}", key)), origin.as_bytes());
+        let (st, ct, body) = route(&core, &format!("/t/{}", key), "GET", b"", "");
+        assert_eq!(st, "200 OK", "wiped texture must self-heal via the origin map");
+        assert_eq!(ct, "image/png");
+        assert_eq!(body, png, "self-healed bytes must match the origin png");
+        assert!(cache_path(&core, &key).unwrap().is_file(), "png must be re-cached");
+        let log = read_log(&core);
+        assert!(log.contains("src=selfheal"), "self-heal must be visible in the log: {}", log);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn texture_404_is_visible_in_skinsrv_log() {
+        let (core, base) = fresh_core();
+        // empty cache: an unknown key falls through to the fallback (404) —
+        // exactly the silent failure that used to hide behind 200-OK logs
+        let (st, _, _) = route(&core, "/t/nonexistent00", "GET", b"", "");
+        assert_eq!(st, "404 Not Found");
+        let log = read_log(&core);
+        assert!(log.contains("404 Not Found") && log.contains("src=fallback"),
+                "texture 404 must be visible in skinsrv.log, got: {}", log);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn own_profile_logs_skin_state() {
+        let (core, base) = fresh_core();
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "offline".into(),
+                name: "TestPlayer21".into(),
+                uuid: crate::util::offline_uuid("TestPlayer21"),
+                access_token: String::new(),
+                skin_url: String::new(),
+                skin_model: String::new(),
+                logged: true,
+            });
+        }
+        let (st, _, body) = route(&core, "/minecraft/profile", "GET", b"", "");
+        assert_eq!(st, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(j.get("id").is_some() && j.get("name").is_some(), "profile shape intact");
+        // offline + empty cache: the profile carries either a resolved skin or
+        // the local("own") fallback url — either way the state line lands
+        let log = read_log(&core);
+        assert!(log.contains("own-skin src="), "own-skin state line missing: {}", log);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
