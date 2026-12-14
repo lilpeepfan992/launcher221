@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.3.5";
+pub const LAUNCHER_VERSION: &str = "5.3.6";
 
 /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
 pub fn selected_version(core: &SharedCore) -> String {
