@@ -278,13 +278,70 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
     if path.starts_with("/session/hasJoined") {
         // GET .../hasJoined?username=<name>&serverId=<hash> — vanilla returns
         // the full profile on success and 204 when the player never joined.
-        // We always answer success with the offline UUID of that name.
-        let name = raw.split('?').nth(1).unwrap_or("")
+        // v5.3.6 IDENTITY FIX: the answer used to be a stub — the OFFLINE uuid
+        // of the requested name with an EMPTY textures property, and patch A
+        // zeroed the result entirely: every guest entered the host's world as
+        // the SAME all-zero-uuid player, so the second guest's join
+        // disconnected the first one with "You logged in from another
+        // location" (duplicate_login) and zeroed profiles broke other
+        // players' skins. The answer now carries the REAL profile: the own
+        // session profile for our own name, the ely.by profile (SKIN url
+        // rewritten to the local proxy) for known accounts — real uuid, real
+        // textures. Unknown/offline names keep the offline uuid (unique per
+        // name — no collisions), so pirate joins still succeed with no
+        // license check.
+        let name = raw.split_once('?').map(|(_, q)| q).unwrap_or("")
             .split('&').find_map(|kv| {
                 let (k, v) = kv.split_once('=')?;
                 if k.eq_ignore_ascii_case("username") { Some(v.to_string()) } else { None }
-            }).unwrap_or_default();
+            }).map(|v| urldecode(&v))
+            .unwrap_or_default();
         if name.is_empty() { return ("204 No Content", "application/json", Vec::new()); }
+        let me = snapshot_me(core);
+        let own = me.has_session && name.eq_ignore_ascii_case(&me.name);
+        if own || cached_name_id(core, &name).is_some() || ely_profile_id(&crate::net::Net::skin(), &name).is_some() {
+            let (st, ct, body) = if own {
+                let net = crate::net::Net::skin();
+                let t = textures_value(&me, core, &net);
+                // v5.3.6: record both identities of the own player
+                cache_profile(core, &me.uuid, &me.name,
+                              &profile_json(&me.name, &me.uuid, &t));
+                ("200 OK", "application/json", hasjoined_json(&me.name, &me.uuid, &t))
+            } else {
+                let uuid = cached_name_id(core, &name)
+                    .or_else(|| ely_profile_id(&crate::net::Net::skin(), &name))
+                    .unwrap_or_default();
+                if !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
+                    let net = crate::net::Net::skin();
+                    let t = textures_value(&me, core, &net);
+                    ("200 OK", "application/json", hasjoined_json(&me.name, &me.uuid, &t))
+                } else if !uuid.is_empty() {
+                    // fetch_ely_profile serves the minecraftservices shape
+                    // (dashed id + skins/capes); hasJoined consumers want the
+                    // classic sessionserver shape — rewrap the textures.
+                    let (st, ct, body) = fetch_ely_profile(core, &uuid);
+                    if let Ok(j) = serde_json::from_slice::<Value>(&body) {
+                        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let nm = j.get("name").and_then(|v| v.as_str()).unwrap_or(&name).to_string();
+                        let val = j.pointer("/properties/0/value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !id.is_empty() {
+                            let tex = if val.is_empty() { Value::Null }
+                                else { serde_json::from_slice(&b64decode(&val)).unwrap_or(Value::Null) };
+                            return (st, ct, hasjoined_json(&nm, &id, &tex));
+                        }
+                    }
+                    (st, ct, body)
+                } else {
+                    // lookup failed everywhere: offline identity, no skin
+                    let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
+                    ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
+                        "id": id, "name": name,
+                        "properties": [{"name": "textures", "value": ""}]
+                    })).unwrap_or_default())
+                }
+            };
+            return (st, ct, body);
+        }
         let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
         return ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
             "id": id, "name": name,
@@ -480,6 +537,37 @@ fn dashed(uuid: &str) -> String {
     } else { uuid.to_string() }
 }
 
+/// Decode %XX escapes in a hasJoined query value. Vanilla usernames are plain
+/// ASCII; ely.by names may carry '-'/'.'/'_' — a stray '+' is kept verbatim.
+fn urldecode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = (b[i + 1] as char).to_digit(16);
+            let l = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) { out.push((h * 16 + l) as u8); i += 3; continue; }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Classic sessionserver hasJoined answer: UNDASHED id + a single textures
+/// property (exactly the shape a Yggdrasil server parses after the join
+/// handshake — Java authlib reads the id with the Mojang sessionserver rules,
+/// which are stricter about extra fields than the engine).
+fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+    let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
+    serde_json::to_vec(&serde_json::json!({
+        "id": uuid.replace('-', "").to_lowercase(),
+        "name": name,
+        "properties": [{"name": "textures", "value": tex_b64}]
+    })).unwrap_or_default()
+}
+
 fn textures_cache_dir(core: &SharedCore) -> std::path::PathBuf {
     let d = { core.lock().unwrap().paths.skins.join("cache") };
     crate::util::mkdir_p(&d);
@@ -549,6 +637,14 @@ fn cache_name_key(name: &str) -> String {
 }
 
 /// Store a rewritten profile body by uuid, plus the name->uuid mapping.
+/// v5.3.6: ALSO records the OFFLINE identity of the same person —
+/// offline_uuid(name) -> body. In a client-hosted world every player's
+/// in-game uuid IS the offline uuid (the host's lan world assigns it), and
+/// the engine resolves other players through session.getProfileById
+/// ({profileId}) with exactly that id (ground truth: the discovery keys
+/// baked into the nightly binary). ely.by knows nothing about offline uuids
+/// — before this map every lookup for another player 404ed and friends
+/// rendered default skins even though our profile-by-name answers were fine.
 fn cache_profile(core: &SharedCore, uuid: &str, name: &str, body: &[u8]) {
     let u = uuid.replace('-', "").to_lowercase();
     if u.len() == 32 {
@@ -559,6 +655,12 @@ fn cache_profile(core: &SharedCore, uuid: &str, name: &str, body: &[u8]) {
         let p = textures_cache_dir(core).join(format!("name-{}.json", cache_name_key(name)));
         crate::util::write_file(&p,
             format!("{{\"id\":\"{}\",\"name\":\"{}\"}}", u, name).as_bytes());
+        // the offline identity of the SAME person (v5.3.6)
+        let off = crate::util::offline_uuid(name).replace('-', "").to_lowercase();
+        if off != u {
+            let p = textures_cache_dir(core).join(format!("prof-{}.json", off));
+            crate::util::write_file(&p, body);
+        }
     }
 }
 
@@ -952,7 +1054,11 @@ fn own_profile(core: &SharedCore) -> (&'static str, &'static str, Vec<u8>) {
     }
     let net = crate::net::Net::skin();
     let t = textures_value(&me, core, &net);
-    ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t))
+    let body = profile_json(&me.name, &me.uuid, &t);
+    // v5.3.6: record the own profile under BOTH identities (real + offline)
+    // so getProfileById with the in-game uuid finds it from any client
+    cache_profile(core, &me.uuid, &me.name, &body);
+    ("200 OK", "application/json", body)
 }
 
 /// Any player profile by UUID: current player => local skin; others => ely.by
@@ -969,9 +1075,24 @@ fn profile_by_id(core: &SharedCore, uuid: String) -> (&'static str, &'static str
     if me.has_session && !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
         let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
-        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t));
+        let body = profile_json(&me.name, &me.uuid, &t);
+        cache_profile(core, &me.uuid, &me.name, &body);
+        return ("200 OK", "application/json", body);
     }
-    // other players: live ely.by lookup, SKIN url rewritten to the local proxy
+    // v5.3.6: the host's world identifies players by offline_uuid(name) —
+    // when a client asks for OUR profile by that in-game id, serve the own
+    // profile (the ely.by lookup below would 404 on the offline uuid).
+    if me.has_session && !me.name.is_empty()
+        && uuid == crate::util::offline_uuid(&me.name).replace('-', "").to_lowercase() {
+        let net = crate::net::Net::skin();
+        let t = textures_value(&me, core, &net);
+        let body = profile_json(&me.name, &me.uuid, &t);
+        cache_profile(core, &me.uuid, &me.name, &body);
+        return ("200 OK", "application/json", body);
+    }
+    // other players: live ely.by lookup, SKIN url rewritten to the local proxy.
+    // fetch_ely_profile falls back to the disk cache, which since v5.3.6 also
+    // carries the offline-identity entries written by cache_profile.
     fetch_ely_profile(core, &uuid)
 }
 
@@ -983,7 +1104,9 @@ fn profile_by_name_route(core: &SharedCore, name: String) -> (&'static str, &'st
     if me.has_session && name.eq_ignore_ascii_case(&me.name) {
         let net = crate::net::Net::skin();
         let t = textures_value(&me, core, &net);
-        return ("200 OK", "application/json", profile_json(&me.name, &me.uuid, &t));
+        let body = profile_json(&me.name, &me.uuid, &t);
+        cache_profile(core, &me.uuid, &me.name, &body);
+        return ("200 OK", "application/json", body);
     }
     let uuid = match cached_name_id(core, &name) {
         Some(u) => Some(u),
@@ -1040,7 +1163,10 @@ fn skinsystem_profile(core: &SharedCore, name: &str) -> (&'static str, &'static 
         .map(|s| s.replace('-', "").to_lowercase())
         .filter(|s| s.len() == 32)
         .unwrap_or_else(|| crate::util::offline_uuid(name).replace('-', "").to_lowercase());
-    ("200 OK", "application/json", profile_json(name, &id, &tex2))
+    let body = profile_json(name, &id, &tex2);
+    // v5.3.6: cache so the offline-identity map exists for this player too
+    cache_profile(core, &id, name, &body);
+    ("200 OK", "application/json", body)
 }
 
 /// POST /profilesByName — discovery profiles.getManyByName. Body is a JSON
@@ -1515,7 +1641,7 @@ mod padded_path_tests {
     fn padded_own_profile_returns_profile_not_discovery() {
         let (core, base) = fresh_core();
         let (st, ct, body) = route(&core, &format!("/minecraft/profile{}", PAD),
-                                   "GET", b"", "");
+                                   "GET", b", "");
         assert_eq!(st, "200 OK");
         assert_eq!(ct, "application/json");
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1764,6 +1890,194 @@ mod own_srv_harness {
         }
         eprintln!("HARNESS skinsrv on port {} (session: lilpeepfan-)", srv.port);
         std::thread::sleep(std::time::Duration::from_secs(900));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// v5.3.6: hasJoined must carry the REAL identity + textures of the joining
+// player, and every cached profile must also resolve under the player's
+// OFFLINE in-game identity (the host's lan world assigns offline_uuid(name),
+// which ely.by knows nothing about).
+#[cfg(test)]
+mod hasjoined_tests {
+    use super::*;
+    use crate::core::Core;
+
+    fn fresh_core() -> (crate::core::SharedCore, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("l21-hj-{}-{}", std::process::id(),
+            std::time::SystemTime::now().elapsed().unwrap_or_default().as_nanos()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core = std::sync::Arc::new(std::sync::Mutex::new(Core::new(paths, false)));
+        (core, base)
+    }
+
+    fn props_value(body: &[u8]) -> serde_json::Value {
+        let j: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let val = j.pointer("/properties/0/value").and_then(|v| v.as_str())
+            .unwrap_or("").to_string();
+        assert!(!j.pointer("/properties/0/name").and_then(|v| v.as_str()).unwrap_or("").is_empty(),
+                "textures property missing");
+        serde_json::from_slice(&b64decode(&val)).unwrap()
+    }
+
+    #[test]
+    fn hasjoined_shape_is_classic_sessionserver() {
+        let body = hasjoined_json("Notch", "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+                                  &serde_json::json!({"textures":{"SKIN":{"url":"x"}}}));
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some("069a79f444e94726a5befca90e38aaf5"),
+                   "hasJoined id must be undashed");
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("Notch"));
+        assert_eq!(j.pointer("/properties/0/name").and_then(|v| v.as_str()), Some("textures"));
+    }
+
+    #[test]
+    fn own_name_resolves_to_the_session_identity() {
+        let (core, base) = fresh_core();
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "offline".into(),
+                name: "HJHost21".into(),
+                uuid: crate::util::offline_uuid("HJHost21"),
+                access_token: String::new(),
+                skin_url: String::new(),
+                skin_model: String::new(),
+                logged: true,
+            });
+            c.save_session();
+        }
+        let srv = start(core.clone()).expect("skinsrv starts");
+        let net = crate::net::Net::new();
+        let b = format!("http://127.0.0.1:{}", srv.port);
+        let body = net.http_get(&format!("{}/session/hasJoined?username=HJHost21&serverId=abc", b)).unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let want = crate::util::offline_uuid("HJHost21").replace('-', "").to_lowercase();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some(want.as_str()),
+                   "own name must resolve to the REAL session uuid, not a stub");
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("HJHost21"));
+        let tex = props_value(&body);
+        assert!(tex.is_object(), "own textures must be a JSON object");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn padded_path_still_routes_to_hasjoined() {
+        let (core, base) = fresh_core();
+        let srv = start(core.clone()).expect("skinsrv starts");
+        let net = crate::net::Net::new();
+        let b = format!("http://127.0.0.1:{}", srv.port);
+        let body = net.http_get(&format!("{}/session/hasJoinedaaaaaaaaaaa?username=PadJoin9&serverId=abc", b)).unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let want = crate::util::offline_uuid("PadJoin9").replace('-', "").to_lowercase();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some(want.as_str()),
+                   "padded hasJoined must keep the offline fallback identity");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unknown_name_gets_offline_identity_and_empty_textures() {
+        let (core, base) = fresh_core();
+        let srv = start(core.clone()).expect("skinsrv starts");
+        let net = crate::net::Net::new();
+        let b = format!("http://127.0.0.1:{}", srv.port);
+        let body = net.http_get(&format!("{}/session/hasJoined?username=__hj_nobody_7x__&serverId=abc", b)).unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let want = crate::util::offline_uuid("__hj_nobody_7x__").replace('-', "").to_lowercase();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some(want.as_str()));
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("__hj_nobody_7x__"));
+        // the property must exist (empty value) — a missing property breaks
+        // consumers that unconditionally read properties[0]
+        assert!(j.pointer("/properties/0/name").and_then(|v| v.as_str()) == Some("textures"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ely_name_resolves_to_the_real_ely_identity() {
+        let (core, base) = fresh_core();
+        // seed the profile cache so the test is deterministic even when
+        // ely.by is unreachable: cached_name_id -> fetch_ely_profile ->
+        // live fetch (real profile, same id) or the stale-cache fallback.
+        let fake_tex = serde_json::json!({"textures":{"SKIN":{"url":"http://127.0.0.1:26230/t/zzzzhjtest"}}});
+        cache_profile(&core, "ed85d6703ddd4533a6e22101b45bf5f0", "lilpeepfan-",
+                      &profile_json("lilpeepfan-", "ed85d6703ddd4533a6e22101b45bf5f0", &fake_tex));
+        let srv = start(core.clone()).expect("skinsrv starts");
+        let net = crate::net::Net::new();
+        let b = format!("http://127.0.0.1:{}", srv.port);
+        let body = net.http_get(&format!("{}/session/hasJoined?username=lilpeepfan-&serverId=abc", b)).unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()),
+                   Some("ed85d6703ddd4533a6e22101b45bf5f0"),
+                   "ely.by joiner must keep the REAL ely uuid, not an offline stub");
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("lilpeepfan-"));
+        let tex = props_value(&body);
+        assert!(tex.is_object(), "ely textures must be a JSON object");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn urldecode_handles_escapes_and_keeps_plain() {
+        assert_eq!(urldecode("lilpeepfan-"), "lilpeepfan-");
+        assert_eq!(urldecode("%6d%4f%4a"), "mOJ");
+        assert_eq!(urldecode("a%20b"), "a b");
+        assert_eq!(urldecode("bad%2"), "bad%2"); // malformed escape stays
+    }
+
+    // v5.3.6: the host's world assigns every player the OFFLINE uuid of the
+    // name; the engine resolves other players through getProfileById with
+    // exactly that id. The profile cache must answer it with the REAL
+    // profile of the same person (ely.by knows nothing about offline uuids).
+    #[test]
+    fn offline_identity_resolves_to_the_real_profile() {
+        let (core, base) = fresh_core();
+        let real = "ed85d6703ddd4533a6e22101b45bf5f0";
+        let fake_tex = serde_json::json!({"textures":{"SKIN":{"url":"http://127.0.0.1:26230/t/zzzzofftest"}}});
+        cache_profile(&core, real, "lilpeepfan-",
+                      &profile_json("lilpeepfan-", real, &fake_tex));
+        let off = crate::util::offline_uuid("lilpeepfan-").replace('-', "").to_lowercase();
+        assert_ne!(off, real, "precondition: ely id differs from the offline id");
+        let body = cached_profile_body(&core, &off).expect("offline identity must map to the real profile");
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some("ed85d670-3ddd-4533-a6e2-2101b45bf5f0"),
+                   "the offline-identity answer must carry the REAL dashed ely uuid");
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("lilpeepfan-"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // the own profile must be reachable by the in-game (offline) uuid too —
+    // a guest's client asking getProfileById(offline_uuid(host_name)) for
+    // the HOST's skin is exactly the "host skin is default for guests" case
+    #[test]
+    fn own_profile_recorded_under_both_identities() {
+        let (core, base) = fresh_core();
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "ely".into(),
+                name: "HJHost21".into(),
+                uuid: "ed85d6703ddd4533a6e22101b45bf5f0".into(),
+                access_token: String::new(),
+                skin_url: String::new(),
+                skin_model: String::new(),
+                logged: true,
+            });
+            c.save_session();
+        }
+        let srv = start(core.clone()).expect("skinsrv starts");
+        let net = crate::net::Net::new();
+        let b = format!("http://127.0.0.1:{}", srv.port);
+        // own profile by the REAL uuid seeds the cache; then the OFFLINE
+        // uuid must resolve to the same person (network-free: cache hit)
+        let _ = net.http_get(&format!("{}/profile/ed85d6703ddd4533a6e22101b45bf5f0", b)).unwrap();
+        let off = crate::util::offline_uuid("HJHost21").replace('-', "").to_lowercase();
+        let body = net.http_get(&format!("{}/profile/{}", b, off)).unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j.get("name").and_then(|v| v.as_str()), Some("HJHost21"),
+                   "getProfileById(offline uuid of the host) must return the host profile");
+        assert_eq!(j.get("id").and_then(|v| v.as_str()), Some("ed85d670-3ddd-4533-a6e2-2101b45bf5f0"),
+                   "the answer must carry the REAL uuid so skins/identity stay consistent");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
