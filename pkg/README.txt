@@ -1,5 +1,36 @@
-launcher21 v5.3.6 — friends finally see your skin; third-player kick diagnosed
-=========================================================================
+launcher21 v5.3.7 — Modrinth-style catalog pages; infinite scroll; real category chips; friend's skin fixed for good
+=========================================================================================
+
+WHAT'S NEW IN 5.3.7 (CATALOG LIKE MODRINTH; GUEST SKINS IN BOTH PROFILE SHAPES)
+---------------------------
+1. CATALOG PAGES like Modrinth: click a map / resource pack / shader / mod
+   (card title, Details button, or the dice banner's Details) and the launcher
+   opens a FULL project page: complete description, counters, dates, license,
+   client/server support, source links, gallery and the version list — every
+   release installable right from the page (maps unpack into saves/, packs,
+   shaders and hmods land in their game folders). Details are cached, so
+   reopening is instant.
+2. INFINITE SCROLL in every catalog: keep scrolling, the next page loads and
+   APPENDS (deduplicated). No more page-hopping; the < > buttons still work.
+   CurseForge map chips keep filtering client-side — the scroll tracks the
+   RAW fetch position so filtered lists continue correctly.
+3. REAL CATEGORY CHIPS on every tab: resource packs — 29 live Modrinth
+   categories, shaders — 19 (there were NONE before), maps — the actual 7
+   CurseForge categories (the old list invented slugs that matched nothing),
+   mods — Mod / Native mod type filters.
+4. FRIEND'S SKIN, part 3: the skinsrv log proved the guest profile AND the
+   png both reached the engine (texture key 1f8bcc...04023 = sha256 of
+   Fomma's ely.by skin url, png=1503 bytes, 64x64) and the skin STILL
+   rendered default. Engine disassembly shows the guest-skin path reads the
+   minecraftservices profile shape (skins[]) while hasJoined answered only
+   the classic sessionserver shape. hasJoined now carries BOTH shapes
+   (+ privileges), unknown/offline names get a best-effort skinsystem skin
+   instead of an empty textures stub, and every answer logs
+   "INFO has-joined name=... src=own|ely|cache|offline skin=yes|NO".
+5. 59 tests green (was 52): +both-shapes hasJoined, +offline-name skin,
+   +has-joined log line, +live guest-skin check in the pipeline test (real
+   ely.by join: real uuid, skins[] proxy url, png downloads), +HTML/Markdown
+   converters, +Modrinth detail page, +scroll bookkeeping.
 
 WHAT'S NEW IN 5.3.6 (UNIQUE GUEST IDENTITIES — "You logged in from another
 location" GONE; SKINS VISIBLE TO OTHERS)
