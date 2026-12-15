@@ -51,6 +51,54 @@ impl Net {
         }
     }
 
+    /// v5.3.8: HARD DEADLINE for catalog requests. ureq's timeout() does not
+    /// cover DNS resolution (std::net::ToSocketAddrs blocks without any
+    /// timeout), so a stuck resolver — the real-world cause of "a catalog tab
+    /// sits on Loading forever" — used to hang the search thread for minutes.
+    /// The call now runs on a helper thread and is abandoned after `secs`
+    /// seconds with a clear error; the abandoned thread finishes (or leaks)
+    /// harmlessly in the background.
+    pub fn http_get_watchdog(&self, url: &str, secs: u64) -> Result<Vec<u8>, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        let agent = self.agent.clone();
+        let url = url.to_string();
+        std::thread::Builder::new().name("l21-get".into()).spawn(move || {
+            let res = match agent.get(&url).call() {
+                Ok(r) => read_all(r),
+                Err(e) => Err(format!("{}", e)),
+            };
+            let _ = tx.send(res);
+        }).map_err(|e| format!("spawn: {}", e))?;
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "no answer in {}s (the source or your DNS may be stuck) — try again", secs)),
+        }
+    }
+
+    /// v5.3.8: watchdog variant of http_get_headers (CurseForge API + CDN).
+    pub fn http_get_headers_watchdog(&self, url: &str, headers: &[(&str, &str)], secs: u64) -> Result<Vec<u8>, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        let agent = self.agent.clone();
+        let url = url.to_string();
+        let hdrs: Vec<(String, String)> = headers.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        std::thread::Builder::new().name("l21-get".into()).spawn(move || {
+            let mut req = agent.get(&url);
+            for (k, v) in &hdrs { req = req.set(k, v); }
+            let res = match req.call() {
+                Ok(r) => read_all(r),
+                Err(e) => Err(format!("{}", e)),
+            };
+            let _ = tx.send(res);
+        }).map_err(|e| format!("spawn: {}", e))?;
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "no answer in {}s (the source or your DNS may be stuck) — try again", secs)),
+        }
+    }
+
     pub fn http_get_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         let mut req = self.agent.get(url);
         for (k, v) in headers { req = req.set(k, v); }
