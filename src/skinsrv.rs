@@ -1641,7 +1641,7 @@ mod padded_path_tests {
     fn padded_own_profile_returns_profile_not_discovery() {
         let (core, base) = fresh_core();
         let (st, ct, body) = route(&core, &format!("/minecraft/profile{}", PAD),
-                                   "GET", b", "");
+                                   "GET", b"", "");
         assert_eq!(st, "200 OK");
         assert_eq!(ct, "application/json");
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
