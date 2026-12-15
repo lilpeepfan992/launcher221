@@ -203,7 +203,7 @@ impl Core {
             horizon_build: String::new(), mc_build: String::new(),
             game_crashed: false, crash_report: None, crash_tail: Vec::new(),
             fabric: LoaderInfo { id: "fabric".into(), name: "Fabric Loader".into(), ..Default::default() },
-            forge: LoaderInfo { id: "forge".into(), name: "Forge Loader".into(), ..Default::default() },
+            forge: LoaderInfo { id: "forge".into(), name: "Forge".into(), ..Default::default() },
             optifine: LoaderInfo { id: "optifine".into(), name: "OptiFine".into(), ..Default::default() },
             asset_index_id: String::new(),
             game_child: None, game_exit: String::new(), game_running: false,
