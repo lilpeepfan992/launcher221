@@ -1,31 +1,31 @@
 launcher21 v5.3.6 — friends finally see your skin; third-player kick diagnosed
 =========================================================================
 
-WHAT'S NEW IN 5.3.6 (SKINS FOR OTHERS + 100-PLAYER HOSTING SELF-HEAL)
+WHAT'S NEW IN 5.3.6 (UNIQUE GUEST IDENTITIES — "You logged in from another
+location" GONE; SKINS VISIBLE TO OTHERS)
 ---------------------------
-1. FIXED: other players saw your skin as DEFAULT. The session endpoint
-   /session/hasJoined (the one a server/host uses to resolve a joining
-   player) answered with a stub: the OFFLINE uuid of the name and an EMPTY
-   textures property. Any server resolving players through it rendered
-   everyone default. hasJoined now answers with the REAL profile: own
-   session profile for your name, the ely.by profile (real uuid + SKIN url
-   rewritten to the local proxy) for known accounts, offline fallback for
-   unknown names (pirate joins keep working).
-2. "You logged in from another location" when a THIRD player joins — root
-   cause pinned by probing the pinned engine nightly (client + horizon-server):
-   the message is sent by the world-HOSTING Horizon client whose admit gate
-   caps the world at 2 players (the dedicated horizon-server binary cannot
-   even send that message). The launcher applies the 100-player patch (U1)
-   to every engine it installs (re-verified byte-exact against the real
-   binary), and NOW ALSO self-heals an installed client missing chain
-   markers at every launch (no 173 MB re-download) and says so in the log.
-   Worlds hosted by a client installed by THIS launcher take up to 100
-   players; a host running a bare/unpatched Horizon client still caps at 2.
+1. FIXED: "Connection Lost — You logged in from another location" when the
+   third player joins. Root cause (engine disassembly): the launcher's old
+   patch A zeroed auth::has_joined, so the host's world treated EVERY guest
+   as the same all-zero-uuid player — the second guest's join disconnected
+   the first one (duplicate_login). The new patch A2 RESTORES the original
+   has_joined code; the engine's real verification flow now runs against
+   the local session service, which answers a REAL profile with a unique
+   offline uuid per joining name. No duplicates — up to 100 players (the
+   U1 admit cap) work as asked. Old installs are repaired IN PLACE at the
+   next launch (no 173 MB re-download).
+2. FIXED: other players saw your skin as DEFAULT. Two causes, both fixed:
+   (a) the zeroed has_joined profiles carried no textures at all;
+   (b) the host's world identifies players by their offline uuid, and
+   ely.by knows nothing about offline uuids — getProfileById 404ed. Now
+   /session/hasJoined answers the REAL profile (own session / ely.by with
+   the SKIN url rewritten to the local proxy), and every cached profile is
+   also recorded under the player's offline in-game uuid.
 3. horizon-server now also gets the 32 MB join-payload frame cap (patch F)
    at install time — big worlds no longer kill later joins on the dedicated
    server with "End of stream".
-4. 50 tests green (was 41); the patch chain re-verified against the real
-   vanilla nightly fixture (windows gold hash match).
+4. 52 tests green (was 41); the patch chain re-verified against the real
+   vanilla nightly fixtures (linux + windows gold hash match).
 
 WHAT WAS NEW IN 5.3.5 (SKINS ACTUALLY RENDER — the root cause found)
 ---------------------------
