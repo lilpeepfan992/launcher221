@@ -115,9 +115,16 @@ fn search_horizon(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     let cat = horizon_catalog(net)?;
     let q = req.query.to_lowercase();
     let want_shaders = req.kind == CatalogKind::Shaders;
+    // v5.3.7: type chips on the Mods tab ("Mod", "Native mod") filter
+    // client-side on the entry type the Horizon page prints (loose match).
+    let want_types: Vec<String> = req.categories.iter().map(|c| norm_cat(c)).collect();
     let mut all: Vec<CatalogItem> = cat.into_iter()
         .filter(|e| !HORIZON_JUNK_SLUGS.contains(&e.slug.as_str()))
         .filter(|e| if want_shaders { is_horizon_shader(&e.etype) } else { is_horizon_mod(&e.etype) })
+        .filter(|e| want_types.is_empty() || want_types.iter().any(|w| {
+            let n = norm_cat(&e.etype);
+            !n.is_empty() && (n.contains(w.as_str()) || w.contains(n.as_str()))
+        }))
         .filter(|e| q.is_empty()
             || e.slug.to_lowercase().contains(&q)
             || e.title.to_lowercase().contains(&q)
@@ -142,6 +149,7 @@ fn search_horizon(net: &Net, req: &CatalogPage) -> Result<CatalogPage, String> {
     res.total = total as u64;
     res.page_num = req.offset / LIMIT + 1;
     res.pages = ((total + LIMIT - 1) / LIMIT).max(1);
+    res.raw_offset = req.offset + res.results.len(); // v5.3.7 infinite scroll
     Ok(res)
 }
 
@@ -257,6 +265,9 @@ fn search_curseforge(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, Strin
     }
     res.page_num = req.offset / LIMIT + 1;
     res.pages = ((res.total as usize + LIMIT - 1) / LIMIT).max(1);
+    // v5.3.7: the RAW rows fetched (before the client-side chip filter) — the
+    // infinite scroll continues from here, not from the filtered count
+    res.raw_offset = req.offset + page_size;
     Ok(res)
 }
 
@@ -322,6 +333,7 @@ fn search_modrinth(_net: &Net, req: &CatalogPage) -> Result<CatalogPage, String>
     }
     res.page_num = req.offset / LIMIT + 1;
     res.pages = ((res.total as usize + LIMIT - 1) / LIMIT).max(1);
+    res.raw_offset = req.offset + res.results.len(); // v5.3.7 infinite scroll
     Ok(res)
 }
 
@@ -396,6 +408,379 @@ pub fn random_item(net: &Net, kind: &CatalogKind) -> Result<CatalogItem, String>
             if items.is_empty() { return Err("Modrinth: the dice page came back empty — roll again".into()); }
             Ok(items.swap_remove(dice_rand(items.len())))
         }
+    }
+}
+
+// ============================================================ detail pages (v5.3.7)
+// Modrinth-style "everything about this project on one page": full description,
+// license, dates, counters, gallery and the version list with per-version
+// install. Sources mirror the catalog: Modrinth (packs/shaders), CurseForge
+// (maps), playhorizon.dev (mods).
+
+/// One row of the version list on the detail page.
+#[derive(Clone, Debug, Default)]
+pub struct DetailVersion {
+    pub name: String,       // version name ("1.2.3+mc26.3")
+    pub date: String,       // published (ISO, date part only)
+    pub size: u64,          // primary file size in bytes
+    pub filename: String,
+    pub url: String,        // primary file url (direct download)
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub cf_file_id: u64,    // CurseForge only: install by file id
+}
+
+/// Everything the detail page renders.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogDetail {
+    pub title: String,
+    pub author: String,
+    pub icon_url: String,
+    pub desc: String,          // short tagline (same as the list card)
+    pub body: String,          // FULL description, plain text
+    pub downloads: u64,
+    pub follows: u64,          // Modrinth followers (0 elsewhere)
+    pub license: String,
+    pub source_url: String,    // repository / project page link
+    pub page_url: String,      // "open in browser" link
+    pub published: String,
+    pub updated: String,
+    pub client_side: String,   // modrinth: required/optional/unsupported/""
+    pub server_side: String,
+    pub categories: Vec<String>,
+    pub gallery: Vec<String>,  // image urls (fetched through ui_icons)
+    pub versions: Vec<DetailVersion>,
+}
+
+/// Strip HTML tags and decode the common entities into readable plain text
+/// (CurseForge descriptions and Horizon pages are HTML).
+fn html_to_text(s: &str) -> String {
+    // decode entities first — every replacement is plain ASCII, so the tag
+    // scanner below stays byte-safe while UTF-8 text passes through untouched
+    let s = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    let lower = s.to_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut rest: &str = &s;
+    let mut low: &str = &lower;
+    let mut skip: &str = "";
+    while !rest.is_empty() {
+        if !skip.is_empty() {
+            match low.find(skip) {
+                Some(p) => { rest = &rest[p + skip.len()..]; low = &low[p + skip.len()..]; skip = ""; }
+                None => break,
+            }
+            continue;
+        }
+        if low.starts_with("<script") {
+            skip = "</script>";
+            rest = &rest[7.min(rest.len())..]; low = &low[7.min(low.len())..];
+            continue;
+        }
+        if low.starts_with("<style") {
+            skip = "</style>";
+            rest = &rest[6.min(rest.len())..]; low = &low[6.min(low.len())..];
+            continue;
+        }
+        if low.starts_with("<!--") {
+            match low.find("-->") { Some(p) => { rest = &rest[p + 3..]; low = &low[p + 3..]; } None => break }
+            out.push('\n');
+            continue;
+        }
+        if rest.starts_with('<') {
+            match rest.find('>') {
+                Some(p) => { rest = &rest[p + 1..]; low = &low[p + 1..]; }
+                None => break,
+            }
+            out.push('\n'); // block-ish tags separate paragraphs
+            continue;
+        }
+        // copy the text run up to the next tag verbatim (UTF-8 safe)
+        let take = rest.find('<').unwrap_or(rest.len());
+        out.push_str(&rest[..take]);
+        rest = &rest[take..];
+        low = &low[take..];
+    }
+    // collapse runs of blank lines and spaces
+    let mut clean = String::with_capacity(out.len());
+    let mut blank = 0;
+    let mut prev_space = false;
+    for ch in out.chars() {
+        match ch {
+            '\n' => { blank += 1; if blank <= 2 { clean.push('\n'); } prev_space = false; }
+            ' ' | '\t' | '\r' => { if !prev_space { clean.push(' '); } prev_space = true; }
+            c => { blank = 0; prev_space = false; clean.push(c); }
+        }
+    }
+    clean.trim().to_string()
+}
+
+/// Modrinth bodies are Markdown. egui renders plain text, so keep the words
+/// and drop the syntax: images, links (keep url on its own line), headers,
+/// emphasis, code fences.
+fn md_to_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_fence = false;
+    for line in s.lines() {
+        let mut l = line.trim_end().to_string();
+        if l.trim_start().starts_with("```") { in_fence = !in_fence; out.push('\n'); continue; }
+        if !in_fence {
+            // images ![alt](url) -> dropped
+            while let Some(st) = l.find("![") {
+                let Some(mid) = l[st..].find("](") else { break };
+                let tail = &l[st + mid + 2..];
+                let Some(end_rel) = tail.find(')') else { break };
+                let end = st + mid + 2 + end_rel;
+                l = format!("{}{}", &l[..st], &l[end + 1..]);
+            }
+            // links [text](url) -> text (url)
+            while let Some(st) = l.find('[') {
+                let Some(mid) = l[st..].find("](") else { break };
+                let tail = &l[st + mid + 2..];
+                let Some(end_rel) = tail.find(')') else { break };
+                let text = &l[st + 1..st + mid];
+                let url = &tail[..end_rel];
+                let repl = if url.contains("://") && text.trim().is_empty() {
+                    url.to_string()
+                } else if url.contains("://") {
+                    format!("{} ({})", text, url)
+                } else { text.to_string() };
+                let end = st + mid + 2 + end_rel;
+                l = format!("{}{}{}", &l[..st], repl, &l[end + 1..]);
+            }
+            l = l.replace("**", "").replace("__", "").replace("##", "").replace("###", "");
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    html_to_text(&out)
+}
+
+/// Fetch everything the detail page needs for one catalog item.
+/// `item.source` decides the API: modrinth | curseforge | horizon.
+pub fn project_detail(net: &Net, kind: &CatalogKind, item: &CatalogItem) -> Result<CatalogDetail, String> {
+    match item.source.as_str() {
+        "modrinth" => modrinth_detail(net, kind, item),
+        "curseforge" => curseforge_detail(net, item),
+        _ => horizon_detail(net, item),
+    }
+}
+
+fn modrinth_detail(net: &Net, _kind: &CatalogKind, item: &CatalogItem) -> Result<CatalogDetail, String> {
+    let short = Net::short();
+    let id = if item.id.is_empty() { item.slug.clone() } else { item.id.clone() };
+    let body_bytes = short.http_get(&format!("https://api.modrinth.com/v2/project/{}", url_encode(&id)))
+        .map_err(|e| format!("Modrinth: {}", e))?;
+    let j: Value = serde_json::from_slice(&body_bytes).map_err(|_| "malformed project response".to_string())?;
+    let slug = j.get("slug").and_then(|v| v.as_str()).unwrap_or(&item.slug).to_string();
+    let pid = j.get("id").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+    let mut d = CatalogDetail {
+        title: j.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        author: item.author.clone(),
+        icon_url: j.get("icon_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        desc: j.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        body: md_to_text(j.get("body").and_then(|v| v.as_str()).unwrap_or("")),
+        downloads: j.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
+        follows: j.get("followers").and_then(|v| v.as_u64()).unwrap_or(0),
+        license: j.pointer("/license/id").and_then(|v| v.as_str())
+            .map(|s| s.to_string()).unwrap_or_default(),
+        source_url: j.get("source_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        page_url: format!("https://modrinth.com/{}", if slug.is_empty() { pid.clone() } else { slug }),
+        published: iso_date(j.get("published").and_then(|v| v.as_str()).unwrap_or("")),
+        updated: iso_date(j.get("updated").and_then(|v| v.as_str()).unwrap_or("")),
+        client_side: j.get("client_side").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        server_side: j.get("server_side").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    if d.title.is_empty() { d.title = item.title.clone(); }
+    if let Some(cats) = j.get("categories").and_then(|v| v.as_array()) {
+        for c in cats.iter().filter_map(|v| v.as_str()) { d.categories.push(c.to_string()); }
+    }
+    if let Some(gal) = j.get("gallery").and_then(|v| v.as_array()) {
+        for g in gal.iter().filter_map(|v| v.get("url")).filter_map(|v| v.as_str()) {
+            d.gallery.push(g.to_string());
+        }
+    }
+    // versions (newest first); unfiltered — shader packs ship with iris,
+    // canvas, optifine loaders and a loader facet would hide valid releases
+    let vb = short.http_get(&format!("https://api.modrinth.com/v2/project/{}/version", url_encode(&pid)))
+        .map_err(|e| format!("Modrinth versions: {}", e))?;
+    let varr: Value = serde_json::from_slice(&vb).map_err(|_| "malformed versions response".to_string())?;
+    if let Some(arr) = varr.as_array() {
+        for v in arr.iter().take(20) {
+            let files = v.get("files").and_then(|f| f.as_array());
+            let file = files.and_then(|fs| fs.iter().find(|f| f.get("primary").and_then(|p| p.as_bool()).unwrap_or(false))
+                .or_else(|| fs.first()));
+            let Some(file) = file else { continue };
+            d.versions.push(DetailVersion {
+                name: v.get("version_number").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                date: iso_date(v.get("date_published").and_then(|v| v.as_str()).unwrap_or("")),
+                size: file.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                filename: file.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url: file.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                game_versions: v.get("game_versions").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).take(3).map(|s| s.to_string()).collect()).unwrap_or_default(),
+                loaders: v.get("loaders").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).take(3).map(|s| s.to_string()).collect()).unwrap_or_default(),
+                cf_file_id: 0,
+            });
+        }
+    }
+    Ok(d)
+}
+
+fn curseforge_detail(net: &Net, item: &CatalogItem) -> Result<CatalogDetail, String> {
+    let mid = item.id.parse::<u64>().map_err(|_| "bad mod id".to_string())?;
+    let j = cf_get(net, &format!("/mods/{}", mid))?;
+    let m = j.get("data").cloned().unwrap_or(Value::Null);
+    let mut d = CatalogDetail {
+        title: m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        author: item.author.clone(),
+        icon_url: m.pointer("/logo/thumbnailUrl").and_then(|v| v.as_str())
+            .or_else(|| m.pointer("/logo/url").and_then(|v| v.as_str()))
+            .unwrap_or("").to_string(),
+        desc: m.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        body: html_to_text(m.get("description").and_then(|v| v.as_str()).unwrap_or("")),
+        downloads: m.get("downloadCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        page_url: m.get("links").and_then(|v| v.get("websiteUrl")).and_then(|v| v.as_str())
+            .unwrap_or(&format!("https://www.curseforge.com/minecraft/search?search={}", item.slug)).to_string(),
+        source_url: m.get("links").and_then(|v| v.get("sourceUrl")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        published: iso_date(m.get("dateCreated").and_then(|v| v.as_str()).unwrap_or("")),
+        updated: iso_date(m.get("dateModified").and_then(|v| v.as_str()).unwrap_or("")),
+        ..Default::default()
+    };
+    if d.title.is_empty() { d.title = item.title.clone(); }
+    if let Some(cats) = m.get("categories").and_then(|v| v.as_array()) {
+        for c in cats.iter().filter_map(|c| c.get("name")).filter_map(|v| v.as_str()) {
+            d.categories.push(c.to_string());
+        }
+    }
+    // screenshots (real images first)
+    if let Some(imgs) = m.get("screenshots").and_then(|v| v.as_array()) {
+        for s in imgs.iter().filter_map(|s| s.get("url")).filter_map(|v| v.as_str()) {
+            d.gallery.push(s.to_string());
+        }
+        for s in imgs.iter().filter_map(|s| s.get("thumbnailUrl")).filter_map(|v| v.as_str()) {
+            d.gallery.push(s.to_string());
+        }
+    }
+    let jf = cf_get(net, &format!("/mods/{}/files?pageSize=15", mid))?;
+    if let Some(arr) = jf.get("data").and_then(|v| v.as_array()) {
+        for f in arr.iter() {
+            d.versions.push(DetailVersion {
+                name: f.get("displayName").and_then(|v| v.as_str())
+                    .unwrap_or(&f.get("fileName").and_then(|v| v.as_str()).unwrap_or("")).to_string(),
+                date: iso_date(f.get("fileDate").and_then(|v| v.as_str()).unwrap_or("")),
+                size: f.get("fileLength").and_then(|v| v.as_u64()).unwrap_or(0),
+                filename: f.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url: f.get("downloadUrl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                game_versions: f.get("gameVersions").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).take(3).map(|s| s.to_string()).collect()).unwrap_or_default(),
+                loaders: vec![],
+                cf_file_id: f.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
+            });
+        }
+    }
+    Ok(d)
+}
+
+fn horizon_detail(net: &Net, item: &CatalogItem) -> Result<CatalogDetail, String> {
+    let slug = item.slug.clone();
+    let short = Net::short();
+    let page_url = format!("https://playhorizon.dev/mods/{}", url_encode(&slug));
+    let mut d = CatalogDetail {
+        title: if item.title.is_empty() { slug.clone() } else { item.title.clone() },
+        author: item.author.clone(),
+        icon_url: format!("https://dl.playhorizon.dev/mods/pages/icons/{}.png", slug),
+        desc: item.desc.clone(),
+        downloads: item.downloads,
+        page_url,
+        categories: vec![item.categories.first().cloned().unwrap_or_default()],
+        ..Default::default()
+    };
+    // the release file (same resolution the installer uses) is the one version
+    match horizon_release_url(net, &slug) {
+        Ok((url, version)) => {
+            let fname = url.rsplit('/').next().unwrap_or("file").to_string();
+            d.versions.push(DetailVersion {
+                name: if version.is_empty() { "latest release".into() } else { version },
+                date: String::new(),
+                size: 0,
+                filename: fname,
+                url,
+                game_versions: vec![],
+                loaders: vec![],
+                cf_file_id: 0,
+            });
+        }
+        Err(e) => { d.body = format!("(no downloadable release right now: {})", e); }
+    }
+    // meta description when the catalog scrape came back thin
+    if let Ok(bytes) = short.http_get(&format!("https://playhorizon.dev/mods/{}", url_encode(&slug))) {
+        let h = String::from_utf8_lossy(&bytes).into_owned();
+        if d.desc.is_empty() {
+            if let Some(p) = h.find("name=\"description\" content=\"") {
+                let s = &h[p + 29..];
+                if let Some(e) = s.find('"') { d.desc = html_to_text(&s[..e]); }
+            }
+        }
+    }
+    Ok(d)
+}
+
+fn iso_date(s: &str) -> String {
+    s.split('T').next().unwrap_or("").to_string()
+}
+
+/// v5.3.7: install a SPECIFIC file from the detail page's version list.
+/// Modrinth pack/shader files download straight into their game folders;
+/// Horizon .hmod releases land in game/horizon-mods/; CurseForge map files
+/// unpack into game/saves/ (the cf map installer flow, pinned to one file id
+/// instead of "newest").
+pub fn install_file(core: &SharedCore, net: &Net, kind: &CatalogKind,
+                    dv: &DetailVersion, item_title: &str, progress: &ProgressFn) -> String {
+    if dv.cf_file_id > 0 {
+        // CurseForge map file
+        let (cache_dir, saves_dir) = {
+            let c = core.lock().unwrap();
+            (c.paths.cache.clone(), c.paths.saves_dir.clone())
+        };
+        let mut url = dv.url.clone();
+        if url.is_empty() {
+            let enc = url_encode(&dv.filename);
+            url = format!("https://edge.forgecdn.net/files/{}/{}/{}",
+                          dv.cf_file_id / 1000, dv.cf_file_id % 1000, enc);
+        }
+        let dest = cache_dir.join(format!("cfmap_{}", dv.filename.replace('/', "_")));
+        let headers: [(&str, &str); 2] = [("x-api-key", CF_KEY), ("Accept", "application/octet-stream")];
+        if let Err(e) = net.http_download_headers(&url, &dest, &dv.filename, &headers, progress) {
+            return format!("download error: {}", e);
+        }
+        let worldname = install_map_zip(&dest, item_title, &saves_dir);
+        match worldname {
+            Some(w) => { let _ = std::fs::remove_file(&dest);
+                         say(core, &format!("Map installed: game/saves/{}", w)); String::new() }
+            None => "downloaded, but the archive is not a world zip".into(),
+        }
+    } else if !dv.url.is_empty() {
+        // Modrinth pack/shader file — or a Horizon .hmod release
+        let (dir, what) = match kind {
+            CatalogKind::Shaders => (core.lock().unwrap().paths.shaders_dir.clone(), "Shader pack"),
+            CatalogKind::Mods => (core.lock().unwrap().paths.hmods_dir.clone(), "Mod"),
+            _ => (core.lock().unwrap().paths.rp_dir.clone(), "Resource pack"),
+        };
+        let filename = if dv.filename.is_empty() { "pack.zip".to_string() } else { dv.filename.clone() };
+        let dest = dir.join(&filename);
+        match net.http_download(&dv.url, &dest, &filename, progress) {
+            Ok(()) => {
+                say(core, &format!("{} installed: {}", what, dest.display()));
+                String::new()
+            }
+            Err(e) => format!("download error: {}", e),
+        }
+    } else {
+        "this release carries no direct download (use Open page)".into()
     }
 }
 
@@ -691,6 +1076,89 @@ pub fn install_map_zip(zip_path: &std::path::Path, title: &str, saves_dir: &std:
 }
 
 // ---------------------------------------------------------------- tests
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    use crate::net::Net;
+
+    /// v5.3.7: the CurseForge description cleaner must keep readable text and
+    /// UTF-8, drop tags/scripts/styles and decode the common entities.
+    #[test]
+    fn html_to_text_strips_tags_keeps_utf8() {
+        let html = "<p>Привет &amp; мир — <b>Bold</b> &quot;quoted&quot;</p>\
+                    <style>.x{color:red}</style><script>evil()</script>tail";
+        let t = html_to_text(html);
+        assert!(t.contains("Привет & мир"), "utf-8 + entity: {}", t);
+        assert!(t.contains("Bold"), "bold text kept: {}", t);
+        assert!(t.contains("\"quoted\""), "quotes decoded: {}", t);
+        assert!(t.contains("tail"), "text after skip blocks kept: {}", t);
+        assert!(!t.contains("evil"), "script body dropped: {}", t);
+        assert!(!t.contains(".x{"), "style body dropped: {}", t);
+        assert!(!t.contains('<'), "no tags left: {}", t);
+    }
+
+    /// v5.3.7: Modrinth markdown becomes readable plain text: images dropped,
+    /// links -> "text (url)", emphasis markers removed, code fences kept.
+    #[test]
+    fn md_to_text_unwraps_markdown() {
+        let md = "# Title\n\nHello **world** see [the wiki](https://x.y/wiki) or ![pic](https://i.x.y/p.png)\n\n```\nkeep me\n```\n";
+        let t = md_to_text(md);
+        assert!(t.contains("Title"), "headers kept: {}", t);
+        assert!(t.contains("Hello world"), "emphasis markers removed: {}", t);
+        assert!(t.contains("the wiki (https://x.y/wiki)"), "link unwrapped: {}", t);
+        assert!(!t.contains("p.png"), "images dropped: {}", t);
+        assert!(t.contains("keep me"), "code fence content kept: {}", t);
+    }
+
+    /// v5.3.7: the Modrinth detail page carries everything the UI needs —
+    /// full body, counters, dates, categories, gallery and a version list
+    /// with installable files.
+    #[test]
+    fn modrinth_detail_page_is_full() {
+        let net = Net::new();
+        let item = CatalogItem {
+            source: "modrinth".into(), id: "AANBBMI4".into(), slug: "vanilla-plus".into(),
+            title: "Vanilla Plus".into(), author: "isXander".into(),
+            ..Default::default()
+        };
+        let d = match project_detail(&net, &CatalogKind::Packs, &item) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(e.contains("Modrinth"), "detail error must be transport-level, got: {}", e);
+                eprintln!("Modrinth unreachable, detail test skipped: {}", e);
+                return;
+            }
+        };
+        eprintln!("detail: '{}' author '{}' downloads {} versions {} gallery {} body {} chars",
+                  d.title, d.author, d.downloads, d.versions.len(), d.gallery.len(), d.body.len());
+        assert!(!d.title.is_empty(), "detail title missing");
+        assert!(!d.body.is_empty(), "full description missing");
+        assert!(d.downloads > 0, "downloads counter missing");
+        assert!(!d.page_url.is_empty() && d.page_url.starts_with("https://modrinth.com/"),
+                "project page url missing");
+        assert!(!d.versions.is_empty(), "version list missing");
+        let v = &d.versions[0];
+        assert!(!v.name.is_empty(), "version name missing");
+        assert!(!v.url.is_empty(), "version file url missing (per-version install)");
+        assert!(v.cf_file_id == 0, "modrinth versions carry no cf id");
+    }
+
+    /// v5.3.7: infinite-scroll bookkeeping — has_more flips off at the end.
+    #[test]
+    fn catalog_page_has_more_logic() {
+        let mut pg = CatalogPage::new(CatalogKind::Maps, "");
+        pg.total = 0; pg.results = vec![]; pg.raw_offset = 0;
+        assert!(!pg.has_more(), "no results = no scroll");
+        pg.total = 100; pg.raw_offset = 20; pg.results = (0..20)
+            .map(|i| CatalogItem { id: format!("i{}", i), ..Default::default() }).collect();
+        assert!(pg.has_more(), "20 of 100 fetched = more to load");
+        pg.raw_offset = 100;
+        assert!(!pg.has_more(), "raw fetch reached total = end of scroll");
+        pg.raw_offset = 130; // beyond total (chip-filtered CF case guard)
+        assert!(!pg.has_more(), "raw offset beyond total must stop the scroll");
+    }
+}
+
 #[cfg(test)]
 mod dice_tests {
     use super::*;
