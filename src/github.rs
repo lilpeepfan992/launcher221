@@ -25,7 +25,7 @@ const LINUX_ARCHIVE_SHA: &str = "55b17afb54469b2075951b6085d99e8410319af52eb7426
 const WIN_ARCHIVE_SHA: &str = "479c3b70c2a7f2b83b86489d6686d6ce5a9dad7334ac3349eb383c6d637adfe5";
 const LINUX_VANILLA_CLIENT_SHA: &str = "579585dd22fc9a23491fed12f1960220855311635b472561001522ee9d4941ab";
 const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0eabac324ad2d744e9cad83";
-/// accepted patched client hashes. v5.3.1 chain = A, U1, U2, U3, D1-D4, E, F, G.
+/// accepted patched client hashes. v5.3.6 chain = A2, U1, U2, U3, D1-D4, E, F, G.
 /// B and U4 are RETIRED (see engine_patch.rs): U4's pattern hit the bee
 /// pollination goal's state constructor on the Nov-22 nightly and corrupted
 /// mob state — the integrated server died at every world open, which clients
@@ -35,14 +35,22 @@ const WIN_VANILLA_CLIENT_SHA: &str = "ab8feb89d8486d184ce371c1dc9b9b42c330f4a2e0
 /// v5.3.0 "Invalid packet 10 / End of stream" join bug). engine_ok therefore
 /// fails for it and ensure_engine re-patches LOCALLY (no re-download) via
 /// local_repatch().
+/// v5.3.6: the v5.3.1 hashes are NO LONGER accepted either — those binaries
+/// still carry the patch-A zero-uuid has_joined stub (guest #2 kicks guest #1
+/// with "You logged in from another location", skins broken); local_repatch
+/// heals them in place via patch A2.
 /// NOTE: a client repointed to a non-default skinsrv port (launch-time port
 /// fix) has a different hash — engine_ok also accepts it via the structural
 /// check below.
 const PATCHED_LINUX: &[&str] = &[
-    "747cd9d17ec7241114f22ec1349455d67a112e339f15d42cd90c3d081483c91a", // v5.3.1 chain (+ patch G)
+    // v5.3.6 chain (A2 restored has_joined). The v5.3.1 hashes are NOT accepted:
+    // those binaries still carry the zero-uuid has_joined stub (guest #2 kicks
+    // guest #1, skins broken) and are healed in place by local_repatch.
+    "777a0289997821f4776cb9da8eb6887483d2e64aefc46f2ce6509d2b386a8f57",
 ];
 const PATCHED_WIN: &[&str] = &[
-    "1cab6b45824cf19e1905d706d35c8a38a7a5f53ca2eaec7c7d9c29a8951a79ce",  // v5.3.1 chain (+ patch G)
+    // v5.3.6 chain (A2 restored has_joined) — see PATCHED_LINUX above.
+    "927328fadcd45541b6a3a7aa2fa7b9b9a55421df4e7d0f9a6c9ae8d7b1145584",
 ];
 const PATCH_PORT: u16 = 26230; // skinsrv preferred port; the launch passes the real one via env
 
@@ -151,7 +159,8 @@ pub fn engine_ok(core: &SharedCore) -> bool {
 }
 
 /// Marker-based check that a client binary carries the launcher21 patch
-/// chain (100-player admit gate, U4 default, local skin service URLs).
+/// chain (100-player admit gate, original has_joined — no zero-Result stub,
+/// local skin service URLs, 32 MB frame cap, 4096 chat key cap).
 fn structurally_patched(client: &std::path::Path) -> bool {
     match std::fs::read(client) { Ok(d) => client_patched_bytes(&d), Err(_) => false }
 }
@@ -166,9 +175,11 @@ fn stamp_path(bin_dir: &std::path::Path) -> std::path::PathBuf {
     // invalidates every older stamp so an upgraded launcher re-verifies (and,
     // when the structural check fails — an old chain without patch F —
     // re-downloads and re-patches the engine).
-    // v5.3.1: bumped to -3 for the chat-key-cap chain (patch G). An installed
-    // client that misses ONLY patch G is re-patched locally — see local_repatch.
-    bin_dir.join(".l21-client-stamp-3")
+    // v5.3.1: bumped to -3 for the chat-key-cap chain (patch G).
+    // v5.3.6: bumped to -4 for the has_joined restore (patch A2). An installed
+    // client carrying the v5.3.1 chain (or older) is re-patched LOCALLY —
+    // see local_repatch (the zero-uuid stub must not survive the upgrade).
+    bin_dir.join(".l21-client-stamp-4")
 }
 
 fn stat_client(p: &std::path::Path) -> Option<(u64, i64)> {
@@ -256,6 +267,17 @@ pub fn client_patched_bytes_ex(d: &[u8], require_g: bool) -> bool {
                 >= 3
         };
         ok = g_ok;
+        // v5.3.6: the patch-A zero-Result stub must be GONE (restored by A2).
+        // A pre-5.3.6 binary still carries it — such a host gives every joining
+        // guest the same all-zero uuid: guest #2 kicks guest #1 with
+        // "You logged in from another location" and other players' skins break.
+        // NOTE: checked ONLY in the require_g branch — the pre-G check used as
+        // the local_repatch precondition must still accept such binaries so
+        // apply_all can restore the prologue in place (no re-download).
+        if ok {
+            let is_elf = d.starts_with(b"\x7fELF");
+            ok = !crate::engine_patch::hasjoined_stubbed(d, is_elf);
+        }
     }
     ok
 }
@@ -270,17 +292,19 @@ pub fn ensure_engine_force(core: &SharedCore, net: &Net) -> bool {
     ensure_engine_impl(core, net, true)
 }
 
-/// v5.3.1: in-place patch-chain upgrade for an already installed engine.
-/// Runs when the installed client passes the pre-G chain check but misses the
-/// chat-key-cap patch (patch G). The patcher is idempotent, so re-running it
-/// applies ONLY the missing steps; the result is verified and stamped.
+/// In-place patch-chain upgrade for an already installed engine.
+/// Runs when the installed client passes the pre-G chain check but misses
+/// newer steps (patch G; v5.3.6: the patch-A zero-uuid stub that made the
+/// second guest kick the first with "You logged in from another location").
+/// The patcher is idempotent, so re-running it applies ONLY the missing
+/// steps; the result is verified and stamped.
 fn local_repatch(core: &SharedCore) -> bool {
     let bin_dir = { let c = core.lock().unwrap(); c.paths.bin_dir.clone() };
     let client = bin_dir.join(if cfg!(windows) { "client.exe" } else { "client" });
     let Ok(mut data) = std::fs::read(&client) else { return false };
     if data.is_empty() || !client_patched_bytes_pre_g(&data) { return false; }
     let is_elf = data.starts_with(b"\x7fELF");
-    say(core, "Updating the engine patch chain (chat key cap fix)...");
+    say(core, "Updating the engine patch chain (unique guest identities + chat key cap)...");
     let rep = crate::engine_patch::apply_all(&mut data, is_elf, PATCH_PORT);
     if !rep.all_ok() {
         say(core, &format!("Engine re-patch incomplete: {}", rep.failed()));
@@ -288,14 +312,16 @@ fn local_repatch(core: &SharedCore) -> bool {
     }
     crate::util::write_file(&client, &data);
     refresh_client_stamp(&bin_dir, &client, Some(&data));
-    // keep the dedicated server binary on the same protocol fix (best effort)
+    // keep the dedicated server binary on the same protocol fixes (best effort)
     let srv = bin_dir.join(if cfg!(windows) { "horizon-server.exe" } else { "horizon-server" });
     if let Ok(mut sd) = std::fs::read(&srv) {
-        if crate::engine_patch::patch_g(&mut sd) {
+        let f = crate::engine_patch::patch_f(&mut sd);
+        let g = crate::engine_patch::patch_g(&mut sd);
+        if f || g {
             crate::util::write_file(&srv, &sd);
         }
     }
-    say(core, "Engine patch chain updated (chat key cap 512 -> 4096). Friends can join again.");
+    say(core, "Engine patch chain updated (has_joined restored — no more \"You logged in from another location\" at the second guest; chat key cap 512 -> 4096). Friends can join again.");
     true
 }
 
@@ -417,7 +443,13 @@ fn extract_targz(arch: &std::path::Path, bin_dir: &std::path::Path,
         ent.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", rel, e))?;
         // v5.3.1: the dedicated server binary gets the ChatSessionUpdate key-cap
         // fix too (best effort — a pattern miss keeps the official bytes).
+        // v5.3.6: also the raised clientbound frame cap (patch F) — the server
+        // shares a world's join payload as ONE frame; past the vanilla 8 MB
+        // cap every later join died with "End of stream" (the same bug the
+        // client had). The probe on the pinned Nov-22 nightly confirmed the
+        // server binary carries the F site (1 hit) — same-size imm32 rewrite.
         if rel == "horizon-server" {
+            let _ = crate::engine_patch::patch_f(&mut buf);
             let _ = crate::engine_patch::patch_g(&mut buf);
         }
         let out = bin_dir.join(&rel);
@@ -476,7 +508,10 @@ fn extract_zip(arch: &std::path::Path, bin_dir: &std::path::Path,
         e.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", rel, e))?;
         // v5.3.1: the dedicated server binary gets the ChatSessionUpdate key-cap
         // fix too (best effort — a pattern miss keeps the official bytes).
+        // v5.3.6: also the raised clientbound frame cap (patch F), same as the
+        // tar path — see the comment there.
         if rel == "horizon-server.exe" {
+            let _ = crate::engine_patch::patch_f(&mut buf);
             let _ = crate::engine_patch::patch_g(&mut buf);
         }
         crate::util::write_file(&bin_dir.join(&rel), &buf);
