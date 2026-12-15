@@ -303,17 +303,20 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
             let (st, ct, body) = if own {
                 let net = crate::net::Net::skin();
                 let t = textures_value(&me, core, &net);
+                log_hasjoined(core, &name, "own", &me.uuid, &t);
                 // v5.3.6: record both identities of the own player
                 cache_profile(core, &me.uuid, &me.name,
                               &profile_json(&me.name, &me.uuid, &t));
                 ("200 OK", "application/json", hasjoined_json(&me.name, &me.uuid, &t))
             } else {
+                let src = if cached_name_id(core, &name).is_some() { "cache" } else { "ely" };
                 let uuid = cached_name_id(core, &name)
                     .or_else(|| ely_profile_id(&crate::net::Net::skin(), &name))
                     .unwrap_or_default();
                 if !me.uuid.is_empty() && uuid == me.uuid.replace('-', "").to_lowercase() {
                     let net = crate::net::Net::skin();
                     let t = textures_value(&me, core, &net);
+                    log_hasjoined(core, &name, "own", &me.uuid, &t);
                     ("200 OK", "application/json", hasjoined_json(&me.name, &me.uuid, &t))
                 } else if !uuid.is_empty() {
                     // fetch_ely_profile serves the minecraftservices shape
@@ -327,26 +330,22 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
                         if !id.is_empty() {
                             let tex = if val.is_empty() { Value::Null }
                                 else { serde_json::from_slice(&b64decode(&val)).unwrap_or(Value::Null) };
+                            log_hasjoined(core, &nm, src, &id, &tex);
                             return (st, ct, hasjoined_json(&nm, &id, &tex));
                         }
                     }
-                    (st, ct, body)
+                    // v5.3.7: the ely/cached answer failed — answer with the
+                    // offline identity + a best-effort skinsystem skin instead
+                    // of an empty textures stub (or a raw 404 body).
+                    offline_hasjoined(core, &name)
                 } else {
-                    // lookup failed everywhere: offline identity, no skin
-                    let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
-                    ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
-                        "id": id, "name": name,
-                        "properties": [{"name": "textures", "value": ""}]
-                    })).unwrap_or_default())
+                    // lookup failed everywhere: offline identity, skinsystem skin
+                    offline_hasjoined(core, &name)
                 }
             };
             return (st, ct, body);
         }
-        let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
-        return ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({
-            "id": id, "name": name,
-            "properties": [{"name": "textures", "value": ""}]
-        })).unwrap_or_default());
+        return offline_hasjoined(core, &name);
     }
     // v5.1.6: patch E repoints the Realms host here. Realms is a paid
     // Microsoft service — answer with an empty world list so the Realms
@@ -559,13 +558,87 @@ fn urldecode(s: &str) -> String {
 /// property (exactly the shape a Yggdrasil server parses after the join
 /// handshake — Java authlib reads the id with the Mojang sessionserver rules,
 /// which are stricter about extra fields than the engine).
+/// v5.3.7: ALSO carries the minecraftservices shape (top-level skins[]/capes[]
+/// with state/url/variant) plus the privileges payload. The own profile has
+/// worked since v5.3.5 because it carries BOTH shapes; the guest profiles
+/// that flow through hasJoined into the host's lan world carried ONLY the
+/// classic property, and the engine's guest-skin consumer reads the services
+/// shape first (the classic property is its fallback). Extra top-level fields
+/// are ignored by strict authlib parsers (verified in v5.3.6 against the
+/// engine's has_joined consumer), so adding them here is safe for every
+/// client that reads this answer.
 fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
     let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
+    let skin_url = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
+    let variant = match tex.pointer("/textures/SKIN/metadata/model").and_then(|v| v.as_str()) {
+        Some("slim") => "slim",
+        _ => "classic",
+    };
+    let cape_url = tex.pointer("/textures/CAPE/url").and_then(|v| v.as_str()).unwrap_or("");
+    let empty: Vec<Value> = Vec::new();
+    let skins: Vec<Value> = if skin_url.is_empty() { empty.clone() } else { serde_json::from_value(serde_json::json!([
+        { "state": "ACTIVE", "url": skin_url, "variant": variant }
+    ])).unwrap_or_default() };
+    let capes: Vec<Value> = if cape_url.is_empty() { empty } else { serde_json::from_value(serde_json::json!([
+        { "state": "ACTIVE", "url": cape_url }
+    ])).unwrap_or_default() };
     serde_json::to_vec(&serde_json::json!({
         "id": uuid.replace('-', "").to_lowercase(),
         "name": name,
-        "properties": [{"name": "textures", "value": tex_b64}]
+        "properties": [{"name": "textures", "value": tex_b64}],
+        "skins": skins,
+        "capes": capes,
+        "privileges": privileges_scopes(),
+        "banStatus": { "bannedScopes": {} },
+        "profileActions": []
     })).unwrap_or_default()
+}
+
+/// v5.3.7: one-line hasJoined diagnostic for skinsrv.log — the guest-skin
+/// answer used to be completely silent, so "friend's skin is default" gave no
+/// evidence about WHICH branch produced the profile. The line mirrors the
+/// own-skin state line: src=own|ely|cache|offline, skin=yes|NO, model=...
+fn log_hasjoined(core: &SharedCore, name: &str, src: &str, uuid: &str, tex: &Value) {
+    let skin = tex.pointer("/textures/SKIN");
+    let url = skin.and_then(|s| s.get("url")).and_then(|v| v.as_str()).unwrap_or("");
+    let model = skin.and_then(|s| s.pointer("/metadata/model")).and_then(|v| v.as_str()).unwrap_or("-");
+    let line = format!("{} INFO has-joined name={} src={} skin={} model={} uuid={}\n",
+        now_ts(), name, src,
+        if url.is_empty() { "NO" } else { "yes" }, model,
+        if uuid.is_empty() { "-" } else { uuid });
+    log_line(core, &line);
+}
+
+/// v5.3.7: the answer for a name we cannot resolve on ely.by or in the cache
+/// (pirate/offline identity). It used to carry an EMPTY textures property —
+/// meaning offline players NEVER had a skin even when their name existed on
+/// ely.by as a skinsystem profile. Now: offline uuid (unique per name — the
+/// duplicate_login fix stays intact) + a best-effort skinsystem.ely.by skin
+/// rewritten through the local proxy. The profile is cached under the offline
+/// identity so getProfileById(in-game uuid) resolves it from any client.
+fn offline_hasjoined(core: &SharedCore, name: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let id = crate::util::offline_uuid(&name).replace('-', "").to_lowercase();
+    let tex = {
+        let net = crate::net::Net::skin();
+        let url = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&name));
+        match cache_skin_bytes(core, &net, &url) {
+            Some(key) => {
+                let base = format!("http://127.0.0.1:{}", { core.lock().unwrap().skinsrv_port });
+                serde_json::json!({ "textures": { "SKIN": {
+                    "url": format!("{}/t/{}{}", base, TEMPLATE_PAD, key),
+                    "metadata": { "model": "standard" }
+                }}}).pointer("/textures").cloned().unwrap_or(Value::Null)
+            }
+            None => Value::Null,
+        }
+    };
+    log_hasjoined(core, name, "offline", &id, &tex);
+    let tex_eff = if tex.is_object() { tex } else { serde_json::json!({}) };
+    let body = hasjoined_json(name, &id, &tex_eff);
+    // cache under the offline identity so profile_by_id(in-game uuid) works
+    let prof = profile_json(name, &crate::util::offline_uuid(name), &tex_eff);
+    cache_profile(core, &crate::util::offline_uuid(name), name, &prof);
+    ("200 OK", "application/json", body)
 }
 
 fn textures_cache_dir(core: &SharedCore) -> std::path::PathBuf {
@@ -1403,8 +1476,121 @@ mod tests {
             Err(e) => eprintln!("mojang sessionserver unreachable ({}), skipping the texture-proxy check", e),
         }
 
+        // 6) v5.3.7: the guest-skin flow — hasJoined for a real ely.by name
+        //    must answer the REAL profile (classic + services shapes) with the
+        //    SKIN url rewritten to the local proxy (the Fomma case).
+        match net.http_get(&format!("{}/session/hasJoined?username=lilpeepfan-&serverId=0", b)) {
+            Ok(hj) => {
+                let jj: Value = serde_json::from_slice(&hj).expect("hasJoined body parses");
+                let hj_id = jj["id"].as_str().unwrap_or("").to_string();
+                let hj_name = jj["name"].as_str().unwrap_or("").to_string();
+                eprintln!("hasJoined: id={} name={}", hj_id, hj_name);
+                assert_eq!(hj_name, "lilpeepfan-", "hasJoined must resolve the ely name");
+                assert!(!hj_id.is_empty() && hj_id != "00000000000000000000000000000000",
+                        "hasJoined must NOT answer a zero uuid (patch A regression)");
+                let skins = jj.get("skins").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                assert!(!skins.is_empty(), "hasJoined must carry the services skins[] shape");
+                let url = skins[0]["url"].as_str().unwrap_or("").to_string();
+                assert!(url.starts_with(&format!("{}/t/{}", b, TEMPLATE_PAD)),
+                        "hasJoined skin url must go through the local proxy: {}", url);
+                let png = net.http_get(&url).unwrap();
+                assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "hasJoined texture downloads");
+            }
+            Err(e) => eprintln!("ely.by unreachable ({}), skipping the hasJoined guest-skin check", e),
+        }
+
         let _ = std::fs::remove_dir_all(&base);
         eprintln!("SKIN PIPELINE OK");
+    }
+
+    #[test]
+    fn hasjoined_carries_both_profile_shapes() {
+        // v5.3.7: the guest-skin answer must carry the classic sessionserver
+        // shape (b64 textures property) AND the minecraftservices shape
+        // (skins[]/capes[] top-level) — the engine's guest path reads the
+        // services shape, strict authlib parsers ignore the extra fields.
+        let tex = serde_json::json!({ "textures": { "SKIN": {
+            "url": format!("http://127.0.0.1:26230/t/{}abc", TEMPLATE_PAD),
+            "metadata": { "model": "slim" }
+        }}});
+        let body = hasjoined_json("Fomma", "bdb508b9b5364e15860cb1f7d16d873f", &tex);
+        let j: Value = serde_json::from_slice(&body).unwrap();
+        // classic shape
+        assert_eq!(j["id"], "bdb508b9b5364e15860cb1f7d16d873f");
+        assert_eq!(j["name"], "Fomma");
+        let val = j.pointer("/properties/0/value").and_then(|v| v.as_str()).unwrap();
+        let dec = serde_json::from_slice::<Value>(&b64decode(val)).unwrap();
+        assert!(dec.pointer("/textures/SKIN/url").is_some(), "classic textures property missing");
+        // services shape (the v5.3.7 addition)
+        let skins = j.get("skins").and_then(|v| v.as_array()).expect("skins[] missing");
+        assert_eq!(skins.len(), 1);
+        assert_eq!(skins[0]["state"], "ACTIVE");
+        assert!(skins[0]["url"].as_str().unwrap_or("").contains("/t/"));
+        assert_eq!(skins[0]["variant"], "slim", "variant must mirror metadata.model");
+        // privileges travel with the guest profile too
+        assert_eq!(j.pointer("/privileges/multiplayerServer/enabled"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn hasjoined_offline_name_gets_unique_uuid_and_skin() {
+        // v5.3.7: unknown names answer with their offline uuid (unique — the
+        // duplicate_login fix) and a BEST-EFFORT skinsystem skin instead of
+        // an empty textures stub. Network-backed (skinsystem.ely.by).
+        let base = std::env::temp_dir().join(format!("l21-hj-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core: crate::core::SharedCore = std::sync::Arc::new(std::sync::Mutex::new(
+            Core::new(paths, false)));
+        {
+            let mut c = core.lock().unwrap();
+            c.session = Some(crate::core::AppSession {
+                mode: "offline".into(), name: "HostPlayer".into(),
+                uuid: crate::util::offline_uuid("HostPlayer"),
+                ..Default::default()
+            });
+            c.skinsrv_port = 26230; // offline_hasjoined builds proxy urls from it
+            c.save_session();
+        }
+        let (st, ct, body) = offline_hasjoined(&core, "__stranger_xyz__");
+        assert_eq!(st, "200 OK");
+        assert!(ct.contains("json"));
+        let j: Value = serde_json::from_slice(&body).unwrap();
+        let want = crate::util::offline_uuid("__stranger_xyz__").replace('-', "").to_lowercase();
+        assert_eq!(j["id"], want, "the offline identity must be the profile id");
+        assert_eq!(j["name"], "__stranger_xyz__");
+        let val = j.pointer("/properties/0/value").and_then(|v| v.as_str()).unwrap();
+        let dec = serde_json::from_slice::<Value>(&b64decode(val)).unwrap();
+        let skin_url = dec.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
+        // the skinsystem skin may be missing for a nonexistent name — but the
+        // shape must still be a valid (possibly empty) textures object
+        if !skin_url.is_empty() {
+            assert!(skin_url.contains("/t/"), "offline skin url must go through the proxy");
+        }
+        // the profile is cached under the offline identity for getProfileById
+        let cached = cached_profile_body(&core, &want);
+        assert!(cached.is_some(), "offline identity must be cached for profile_by_id");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hasjoined_logs_a_diagnostic_line() {
+        // v5.3.7: every hasJoined answer writes the "has-joined name=... src=..."
+        // line into skinsrv.log — the guest-skin branch used to be silent.
+        let base = std::env::temp_dir().join(format!("l21-hj-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = crate::paths::AppPaths::with_base(base.clone());
+        paths.create_dirs();
+        let core: crate::core::SharedCore = std::sync::Arc::new(std::sync::Mutex::new(
+            Core::new(paths, false)));
+        let tex = serde_json::json!({});
+        log_hasjoined(&core, "Fomma", "ely", "bdb508b9b5364e15860cb1f7d16d873f", &tex);
+        let c = core.lock().unwrap();
+        let log = crate::util::read_file(&c.paths.logs_dir.join("skinsrv.log")).unwrap_or_default();
+        let s = String::from_utf8_lossy(&log).into_owned();
+        assert!(s.contains("INFO has-joined name=Fomma src=ely"), "log line missing: {}", s);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
