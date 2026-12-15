@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
 pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
 pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
 pub const LAUNCHER_NAME: &str = "launcher21";
-pub const LAUNCHER_VERSION: &str = "5.3.6";
+pub const LAUNCHER_VERSION: &str = "5.3.7";
 
 /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
 pub fn selected_version(core: &SharedCore) -> String {
@@ -84,13 +84,24 @@ pub struct CatalogPage {
     // v5.1.8: the 🎲 dice pick — shown in a banner above the results until
     // the user installs it, hides it or runs a new search
     pub random_pick: Option<CatalogItem>,
+    // v5.3.7: infinite scroll bookkeeping. Maps fetch RAW pages (CurseForge
+    // has no category facet — chips filter client-side), so the NEXT fetch
+    // must advance from the raw fetch position, not from the filtered count.
+    pub raw_offset: usize,
 }
 impl CatalogPage {
     pub fn new(kind: CatalogKind, title: &str) -> Self {
         CatalogPage { kind, title: title.into(), query: String::new(),
             sort: "relevance".into(), categories: vec![], results: vec![], total: 0, offset: 0,
             page_num: 1, pages: 1, loading: false, error: String::new(),
-            request_id: 0, searched_once: false, random_pick: None }
+            request_id: 0, searched_once: false, random_pick: None, raw_offset: 0 }
+    }
+    /// v5.3.7: can the infinite scroll fetch another page?
+    /// The scroll ends when the RAW fetch position reaches the total — even
+    /// when chips filtered some of the rows (the CF client-side filter).
+    pub fn has_more(&self) -> bool {
+        self.total > 0 && (self.results.len() as u64) < self.total
+            && (self.raw_offset as u64) < self.total
     }
 }
 
@@ -139,6 +150,19 @@ pub struct Core {
     pub fabric: LoaderInfo,
     pub forge: LoaderInfo,
     pub optifine: LoaderInfo,
+    // v5.3.7: the open detail page (catalog "Modrinth-style" view).
+    // detail = the currently open project (kind, the list item it was opened
+    // from, its fetch state); detail_cache avoids a re-fetch per click.
+    pub detail: Option<(CatalogKind, CatalogItem, DetailState)>,
+    pub detail_cache: HashMap<String, crate::catalog::CatalogDetail>,
+}
+
+/// v5.3.7: fetch state of an open detail page.
+#[derive(Clone, Debug)]
+pub enum DetailState {
+    Loading,
+    Loaded(Box<crate::catalog::CatalogDetail>),
+    Failed(String),
 }
 
 /// Состояние пресета загрузчика (страница loaders.rs; fabric используется java_launch).
@@ -179,7 +203,7 @@ impl Core {
             horizon_build: String::new(), mc_build: String::new(),
             game_crashed: false, crash_report: None, crash_tail: Vec::new(),
             fabric: LoaderInfo { id: "fabric".into(), name: "Fabric Loader".into(), ..Default::default() },
-            forge: LoaderInfo { id: "forge".into(), name: "Forge".into(), ..Default::default() },
+            forge: LoaderInfo { id: "forge".into(), name: "Forge Loader".into(), ..Default::default() },
             optifine: LoaderInfo { id: "optifine".into(), name: "OptiFine".into(), ..Default::default() },
             asset_index_id: String::new(),
             game_child: None, game_exit: String::new(), game_running: false,
@@ -189,6 +213,7 @@ impl Core {
             skinsrv_port: 0,
             skin_rgba: None, skin_for: String::new(), skin_full_rgba: None,
             icon_pixels: HashMap::new(), icon_failed: HashSet::new(),
+            detail: None, detail_cache: HashMap::new(),
             pages: [
                 CatalogPage::new(CatalogKind::Packs, "Resource Packs"),
                 CatalogPage::new(CatalogKind::Maps, "Maps"),
@@ -344,6 +369,10 @@ pub fn run_job(core: SharedCore, net: crate::net::Net, echo: bool, job: Job) {
             Job::SkinCheck => job_skin_check(&core, &net),
             Job::ApplySkin { mode, value } => job_apply_skin(&core, &net, mode, &value),
             Job::RandomPick(kind) => job_random_pick(&core, &net, kind),
+            Job::Detail(kind, item) => job_detail(&core, &net, kind, item),
+            Job::LoadMore(kind) => job_search_more(&core, &net, kind),
+            Job::InstallVersion { kind, version, title } =>
+                job_install_version(&core, &net, kind, version, title),
         }
     });
 }
@@ -362,6 +391,10 @@ pub enum Job {
     SkinCheck,
     ApplySkin { mode: u8, value: String }, // 0=url, 1=file path, 2=ely.by nickname
     RandomPick(CatalogKind), // 🎲 dice — random item from the section (v5.1.8)
+    // v5.3.7: the Modrinth-style detail page + infinite scroll + one-file install
+    Detail(CatalogKind, CatalogItem),
+    LoadMore(CatalogKind),
+    InstallVersion { kind: CatalogKind, version: crate::catalog::DetailVersion, title: String },
 }
 
 // ---------------------------------------------------------------- probe
@@ -692,6 +725,7 @@ fn job_search(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind) {
         let pg = &mut c.pages[kind.idx()];
         pg.loading = true; pg.error.clear();
         pg.request_id += 1;
+        pg.raw_offset = pg.offset; // v5.3.7: the raw fetch position for scroll
         (pg.clone(), pg.request_id)
     };
     let res = crate::catalog::search(net, &req);
@@ -703,6 +737,7 @@ fn job_search(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind) {
         Ok(mut p) => {
             pg.results = std::mem::take(&mut p.results);
             pg.total = p.total; pg.page_num = p.page_num; pg.pages = p.pages;
+            pg.raw_offset = p.raw_offset; // v5.3.7: where the next scroll page starts
             pg.error.clear(); pg.searched_once = true;
             // queue icon fetches
             let urls: Vec<String> = pg.results.iter().filter(|i| !i.icon_url.is_empty())
@@ -714,6 +749,120 @@ fn job_search(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind) {
         }
         Err(e) => { pg.error = e; }
     }
+}
+
+// ---------------------------------------------------------------- detail page
+/// v5.3.7: the Modrinth-style detail page — full project info fetched in a
+/// job thread; cached so reopening the same project is instant.
+fn job_detail(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind, item: CatalogItem) {
+    let key = format!("{}:{}", item.source, item.id);
+    {
+        let mut c = core.lock().unwrap();
+        if let Some(d) = c.detail_cache.get(&key) {
+            c.detail = Some((kind, item, DetailState::Loaded(Box::new(d.clone()))));
+            return;
+        }
+        c.detail = Some((kind.clone(), item.clone(), DetailState::Loading));
+    }
+    match crate::catalog::project_detail(net, &kind, &item) {
+        Ok(d) => {
+            // queue icon + gallery fetches (shared ui_icons cache)
+            let mut urls: Vec<String> = Vec::new();
+            if !d.icon_url.is_empty() { urls.push(d.icon_url.clone()); }
+            urls.extend(d.gallery.iter().take(8).cloned());
+            let ok = d.clone();
+            let mut c = core.lock().unwrap();
+            c.detail_cache.insert(key, ok);
+            if let Some((k, it, _)) = c.detail.as_mut() {
+                if *k == kind && it.id == item.id {
+                    c.detail = Some((kind, item, DetailState::Loaded(Box::new(d))));
+                }
+            }
+            drop(c);
+            for u in urls {
+                let cc = core.clone(); let nn = net.clone(); let uu = u.clone();
+                std::thread::spawn(move || crate::ui_icons::fetch_icon(&cc, &nn, &uu));
+            }
+        }
+        Err(e) => {
+            let mut c = core.lock().unwrap();
+            if let Some((k, it, _)) = c.detail.as_ref() {
+                if *k == kind && it.id == item.id {
+                    c.detail = Some((kind, item, DetailState::Failed(e)));
+                }
+            }
+        }
+    }
+}
+
+/// v5.3.7: infinite scroll — fetch the NEXT page and APPEND. The fetch
+/// position is raw_offset (raw rows fetched so far), because CurseForge map
+/// pages are filtered client-side when chips are active. Results are
+/// de-duplicated (live catalogs shift between requests).
+fn job_search_more(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind) {
+    let (mut req, req_id, already) = {
+        let mut c = core.lock().unwrap();
+        let pg = &mut c.pages[kind.idx()];
+        if pg.loading || !pg.searched_once { return; }
+        if !pg.has_more() { return; }
+        pg.loading = true;
+        pg.request_id += 1;
+        (pg.clone(), pg.request_id, pg.results.len())
+    };
+    req.offset = req.raw_offset;
+    let res = crate::catalog::search(net, &req);
+    let mut c = core.lock().unwrap();
+    let pg = &mut c.pages[kind.idx()];
+    if pg.request_id != req_id { return; } // a newer search/load started
+    pg.loading = false;
+    match res {
+        Ok(mut p) => {
+            let fresh = std::mem::take(&mut p.results);
+            let fetched = fresh.len();
+            let fetched_raw = if fetched == 0 && p.raw_offset > req.raw_offset {
+                p.raw_offset - req.raw_offset
+            } else { fetched };
+            let mut added = 0usize;
+            for it in fresh {
+                let key = format!("{}:{}", it.source, it.id);
+                if pg.results.iter().any(|x| format!("{}:{}", x.source, x.id) == key) { continue; }
+                pg.results.push(it);
+                added += 1;
+            }
+            pg.total = p.total;
+            pg.pages = p.pages;
+            pg.page_num = p.page_num;
+            pg.raw_offset = req.raw_offset + fetched_raw.max(fetched);
+            if added > 0 {
+                pg.error.clear();
+                let urls: Vec<String> = pg.results[already..].iter()
+                    .filter(|i| !i.icon_url.is_empty()).map(|i| i.icon_url.clone()).collect();
+                drop(c);
+                for u in urls {
+                    let cc = core.clone(); let nn = net.clone(); let uu = u.clone();
+                    std::thread::spawn(move || crate::ui_icons::fetch_icon(&cc, &nn, &uu));
+                }
+            } else {
+                // nothing new came back — stop re-triggering on the same scroll
+                pg.raw_offset = pg.total as usize;
+            }
+        }
+        Err(e) => { pg.error = e; pg.raw_offset = req.raw_offset + 20; }
+    }
+}
+
+/// v5.3.7: install one specific release file from the detail page.
+fn job_install_version(core: &SharedCore, net: &crate::net::Net, kind: CatalogKind,
+                       version: crate::catalog::DetailVersion, title: String) {
+    set_progress(core, Some((0.0_f32, format!("downloading {}", version.filename))));
+    // the progress closure must be 'static — carry an owned Arc into it
+    let core2 = core.clone();
+    let prog = move |p: f64, label: &str| {
+        set_progress(&core2, Some((p as f32, format!("downloading {}", label))));
+    };
+    let err = crate::catalog::install_file(core, net, &kind, &version, &title, &prog);
+    set_progress(core, None);
+    if !err.is_empty() { say(core, &format!("Install failed: {}", err)); }
 }
 
 // ---------------------------------------------------------------- install
