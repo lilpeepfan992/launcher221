@@ -1,0 +1,221 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8cdffc1..a89f8ee 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "launcher21"
+-version = "5.3.7"
++version = "5.3.9"
+ edition = "2021"
+ description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
+ [profile.release]
+diff --git a/RELEASE_NOTES-v5.3.9.md b/RELEASE_NOTES-v5.3.9.md
+index 0276e71..e06782d 100644
+--- a/RELEASE_NOTES-v5.3.9.md
++++ b/RELEASE_NOTES-v5.3.9.md
+@@ -1,7 +1,7 @@
+ # launcher21 v5.3.9 — СКИН ДРУГА: НАСТОЯЩИЙ КОРЕНЬ НАЙДЕН И ИСПРАВЛЕН
+ 
+ Дата: 2026-12-15
+-База: дерево v5.3.8-bundle (push-ready; 59 тестов) → **60 зелёных**
++База: main (v5.3.8 docs + net watchdog) + skinsrv-подпись → **60 зелёных, 1 ignored**
+ 
+ ## Что было сделано
+ 
+@@ -46,6 +46,43 @@ Mojang для ely.by невозможна в принципе). Свой ски
+ - Тест `textures_property_always_carries_signature` — gate теперь
+   закрыт регрессионным тестом.
+ 
++## Что показали свежие логи двух клиентов (сборка v5.3.8, до обновления)
++
++Логи двух клиентов на одной машине (lilpeepfan- + Lummee/Fomma) ложатся
++на найденный корень запрос-в-запрос и дополнительно показывают ВТОРОЙ,
++движковый заслон:
++
++1. **Хост видит входящего** (lilpeepfan- ← Lummee): `has-joined … 200 OK`,
++   движок скачивает текстуру (`GET /t/… png=1705 src=cache`) — но рендер
++   отбрасывает БЕЗПОДПИСНОЕ проперти → дефолт. Это чинит v5.3.9.
++2. **Входящий видит уже присутствующих** (Lummee ← lilpeepfan-): движок
++   валидирует url текстуры из player-info против СВОЕГО 40-байтного
++   шаблона `http://127.0.0.1:<свой порт>/t/zzz…` (патчи D3/D4, bcmp
++   первых 39-40 байт — см. v5.3.5 в rewrite_skin_urls). Проперти в пакете
++   собрано skinsrv хоста с портом хоста (26230), а у второго инстанса
++   skinsrv порт 26231 → сравнение не сходится → текстура отбрасывается
++   ЕЩЁ ДО скачивания. Ровно поэтому в логе skinsrv входящего нет НИ
++   ОДНОГО запроса чужого ключа: не «сервер не прислал», а «движок молча
++   не принял».
++
++Отсюда и наблюдение пользователя: «один игрок видит все скины, другие
++нет» — клиент, который был в мире первым, качает скины входящих (но до
++v5.3.9 всё равно рендерил дефолт), а входящие не получают чужие текстуры
++вообще.
++
++## Что чинит v5.3.9, а что остаётся
++
++- Чинит (только обновление лаунчера, без перекачки движка): направление
++  «кто в мире раньше → видит входящих после него» — исходный баг
++  «у друга дефолтный скин». Подпись теперь есть в каждом проперти у
++  каждого клиента, который обновился.
++- Остаётся (заслон №2): направление «входящий → уже присутствующие» на
++  ДРУГИХ портах/машинах. Нужен движковый шаг: входящий клиент должен
++  резолвить скины присутствующих через СВОЙ skinsrv (как A2 уже делает
++  для входящих). План — новый шаг патч-цепочки (H1): apply_all
++  идемпотентен, поэтому и это будет обновлением лаунчера без перекачки
++  движка.
++
+ ## Риг (воспроизводимый стенд)
+ 
+ - `--skinsrv-only --base DIR` — режим лаунчера без GUI (skinsrv + сессия).
+diff --git a/src/core.rs b/src/core.rs
+index 08e2e94..3601bd5 100644
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
+ pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
+ pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
+ pub const LAUNCHER_NAME: &str = "launcher21";
+-pub const LAUNCHER_VERSION: &str = "5.3.7";
++pub const LAUNCHER_VERSION: &str = "5.3.9";
+ 
+ /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
+ pub fn selected_version(core: &SharedCore) -> String {
+diff --git a/src/skinsrv.rs b/src/skinsrv.rs
+index 81c9c4c..d2f4eeb 100644
+--- a/src/skinsrv.rs
++++ b/src/skinsrv.rs
+@@ -25,6 +25,30 @@ const PORTS: [u16; 8] = [26230, 26231, 26232, 26233, 26234, 26235, 26236, 26237]
+ /// rewrite_skin_urls / textures_value. 15 'z' for the 25-byte base.
+ pub(crate) const TEMPLATE_PAD: &str = "zzzzzzzzzzzzzzz";
+ 
++/// v5.3.9: the engine accepts the textures property of ANOTHER player only
++/// when the property carries a `signature` field. Ground truth (rig A/B on
++/// CHAIN_ID 5.3.6-a2): the same hasJoined answer with the signature field
++/// present renders the real skin; without it the render side silently drops
++/// the property and the entity falls back to the uuid-hashed default skin
++/// (the 1.19.3 default-skin families). The engine does NOT validate the
++/// blob's content — a PKCS#1 block-type-01 shaped placeholder passes, which
++/// is all we can ever provide: a real Mojang signature over an ely.by
++/// profile is impossible in principle. Own skins were never gated (they go
++/// through the separate own-profile/services path).
++pub(crate) const PROPERTY_SIGNATURE: &str = "AAH//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAwITAJBgUrDgMCGgUABBQQERITFBUWFxgZGhscHR4fICEiIw==";
++
++/// v5.3.9: the single constructor for every textures property the launcher
++/// serves. hasJoined, getProfileById/profile fetches and the own profile all
++/// build their classic-shape property through this helper so the engine's
++/// signature gate can never be hit by one half of the pipeline again.
++pub(crate) fn textures_property(value_b64: &str) -> serde_json::Value {
++    serde_json::json!({
++        "name": "textures",
++        "value": value_b64,
++        "signature": PROPERTY_SIGNATURE
++    })
++}
++
+ pub struct SkinSrv {
+     pub port: u16,
+     pub discovery_url: String,
+@@ -567,6 +591,12 @@ fn urldecode(s: &str) -> String {
+ /// are ignored by strict authlib parsers (verified in v5.3.6 against the
+ /// engine's has_joined consumer), so adding them here is safe for every
+ /// client that reads this answer.
++/// v5.3.9: the property is built by textures_property() — the engine's
++/// render side drops an UNSIGNED guest textures property (rig A/B), so the
++/// signature field is now always present. This answer doubles as the skin
++/// source for an ARRIVING player: the host's engine consumes it right after
++/// the join handshake, which is exactly the path that showed the default
++/// skin for every friend since v1.
+ fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+     let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
+     let skin_url = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
+     let variant = match tex.pointer("/textures/SKIN/metadata/model").and_then(|v| v.as_str()) {
+@@ -585,7 +615,7 @@ fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+     serde_json::to_vec(&serde_json::json!({
+         "id": uuid.replace('-', "").to_lowercase(),
+         "name": name,
+-        "properties": [{"name": "textures", "value": tex_b64}],
++        "properties": [textures_property(&tex_b64)],
+         "skins": skins,
+         "capes": capes,
+         "privileges": privileges_scopes(),
+@@ -1098,7 +1128,10 @@ fn profile_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+         "id": dashed(uuid),
+         "name": name,
+         "properties": [
+-            {"name": "textures", "value": tex_b64},
++            // v5.3.9: signed — getProfileById/profile fetches feed the same
++            // signature-gated consumer as hasJoined (the lan server also
++            // forwards this profile's property inside its player list).
++            textures_property(&tex_b64),
+             {"name": "privileges", "value": priv_b64}
+         ],
+         "privileges": privileges_scopes(),
+@@ -1263,7 +1296,9 @@ fn profiles_many(core: &SharedCore, body: &[u8]) -> (&'static str, &'static str,
+ }
+ 
+ /// Fetch a player profile from ely.by and rewrite the SKIN url through the
+-/// local texture proxy. The profile is returned unsigned (engine-safe).
++/// local texture proxy. v5.3.9: the rewritten property keeps a signature
++/// field (the engine's gate checks presence only — see PROPERTY_SIGNATURE),
++/// so profile fetches for OTHER players survive the render-side gate too.
+ /// v5.1.4: the successful answer is cached on disk; when ely.by is down the
+ /// last known-good profile is served stale instead of a 404.
+ fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static str, Vec<u8>) {
+@@ -1283,8 +1318,13 @@ fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static s
+                     let Ok(mut t) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
+                     rewrite_skin_urls(core, &net, &mut t);
+                     let new_b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
+-                    // replace the property with the unsigned rewritten value
+-                    *pr = serde_json::json!({ "name": "textures", "value": new_b64 });
++                    // v5.3.9: replace the property with the rewritten value AND
++                    // keep a signature field on it. The url rewrite invalidates
++                    // ely.by's real signature anyway (ely.by signs its original
++                    // value), and the engine only checks the field's PRESENCE
++                    // (rig A/B) — the placeholder passes, the property survives
++                    // the render-side gate.
++                    *pr = textures_property(&new_b64);
+                     tex = t;
+                 }
+             }
+@@ -1314,6 +1354,41 @@ mod tests {
+         serde_json::from_slice(&b64decode(val)).unwrap()
+     }
+ 
++    /// v5.3.9 regression: the engine's guest-skin consumer drops an UNSIGNED
++    /// textures property (rig A/B ground truth — the same answer with the
++    /// signature field present renders the real skin). Every property builder
++    /// must therefore carry PROPERTY_SIGNATURE: hasJoined (the arriving-player
++    /// skin source) and profile_json (getProfileById / the lan server's
++    /// player-list source).
++    #[test]
++    fn textures_property_always_carries_signature() {
++        let tex = serde_json::json!({
++            "textures": { "SKIN": {
++                "url": format!("http://127.0.0.1:26230/t/{}abc123", TEMPLATE_PAD),
++                "metadata": { "model": "slim" }
++            }}
++        });
++        let tex_b64 = b64e(serde_json::to_string(&tex).unwrap().as_bytes());
++
++        let hj: serde_json::Value = serde_json::from_slice(
++            &hasjoined_json("Tester", "7d08b27120a73437b804d503b5e1af73", &tex)).unwrap();
++        assert_eq!(hj.pointer("/properties/0/name").and_then(|v| v.as_str()), Some("textures"));
++        assert_eq!(hj.pointer("/properties/0/signature").and_then(|v| v.as_str()),
++                   Some(PROPERTY_SIGNATURE), "hasJoined property must carry the signature");
++        assert_eq!(hj.pointer("/properties/0/value").and_then(|v| v.as_str()), Some(tex_b64.as_str()));
++        // the value survives unchanged: the engine decodes the same tex json
++        assert_eq!(b64get(&hasjoined_json("Tester", "x", &tex)).pointer("/textures/SKIN/url"),
++                   tex.pointer("/textures/SKIN/url"));
++
++        let pf: serde_json::Value = serde_json::from_slice(
++            &profile_json("Tester", "7d08b271-20a7-3437-b804-d503b5e1af73", &tex)).unwrap();
++        assert_eq!(pf.pointer("/properties/0/signature").and_then(|v| v.as_str()),
++                   Some(PROPERTY_SIGNATURE), "profile property must carry the signature");
++        assert_eq!(pf.pointer("/properties/1/name").and_then(|v| v.as_str()), Some("privileges"));
++        assert_eq!(b64get(&profile_json("Tester", "x", &tex)).pointer("/textures/SKIN/url"),
++                   tex.pointer("/textures/SKIN/url"));
++    }
++
+     #[test]
+     fn skin_pipeline_end_to_end() {
+         let base = std::env::temp_dir().join(format!("l21-skin-test-{}", std::process::id()));
