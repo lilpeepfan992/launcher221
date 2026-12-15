@@ -4,8 +4,13 @@
 // (dl.playhorizon.dev/nightly, hash-verified) and applies the same
 // deterministic patches that launcher21 applies offline:
 //
-//   A  auth::has_joined        -> zeroed 48-byte Result (offline invite-code
-//                                 sessions work, "failed to verify username" gone)
+//   A2 auth::has_joined        -> RESTORE the original prologue (v5.3.6).
+//                                 Patch A (zeroed Result) made the host give
+//                                 every guest the same all-zero uuid: the 2nd
+//                                 guest was kicked with "You logged in from
+//                                 another location" and other players' skins
+//                                 broke. The local session service answers
+//                                 hasJoined with real unique identities now.
 //   U1 lan::Shared::try_admit  -> count := 0, max := 100 (up to 100 players,
 //                                 was 2 — a third join kicked someone;
 //                                 v5.1.4 raises the cap 20 -> 100 per request)
@@ -104,10 +109,10 @@ impl PatchReport {
     }
 }
 
-/// v5.3.1: patch-chain identity. Bump whenever the chain changes; the launcher
+/// v5.3.6: patch-chain identity. Bump whenever the chain changes; the launcher
 /// stamps the installed engine with it and re-patches (locally, no re-download)
 /// when the stamp does not match.
-pub const CHAIN_ID: &str = "5.3.1-g1";
+pub const CHAIN_ID: &str = "5.3.6-a2";
 
 // ---------------------------------------------------------------- mappings
 struct ElfMap { segs: Vec<(u64, u64, u64)> } // (off, va, size)
@@ -236,6 +241,10 @@ fn replace_at(d: &mut [u8], off: usize, new: &[u8]) {
 }
 
 // ---------------------------------------------------------------- stubs
+// The zero-Result stubs patch A used to write into auth::has_joined. Kept as
+// DETECTORS: a binary carrying these bytes is a pre-v5.3.6 install whose host
+// assigns every guest the same all-zero uuid (duplicate_login kick at guest
+// #2 + broken skins) — patch A2 restores the original prologue below.
 const STUB_LINUX: &[u8] = &[
     0x31, 0xC0,                             // xor eax,eax
     0x48, 0x89, 0x07,                       // mov [rdi],rax
@@ -257,17 +266,49 @@ const STUB_WINDOWS: &[u8] = &[
     0xC3,                                   // ret
 ];
 const HAS_JOINED_SYM: &[u8] = b"_RNvNtCs2UPPtQsOIB0_21horizon_client_render4auth10has_joined";
+/// v5.3.6: the ORIGINAL first 26 bytes of auth::has_joined (extracted from the
+/// pinned vanilla nightlies). Patch A used to overwrite this prologue with the
+/// zero-Result stub — which made the host assign EVERY joining guest the same
+/// all-zero uuid: the second guest was disconnected with
+/// "You logged in from another location" (duplicate_login), and zeroed
+/// profiles broke other players' skins. A2 restores the original code so the
+/// engine's real has_joined flow runs against the LOCAL session service
+/// (discovery session.verify -> our /session/hasJoined), which answers a REAL
+/// profile with a unique offline uuid per joining name.
+const ORIG_LINUX_HAS_JOINED: &[u8] = &[
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
+    0x48, 0x81, 0xec, 0xc8, 0x02, 0x00, 0x00,
+    0x4d, 0x89, 0xce, 0x4d, 0x89, 0xc4, 0x49, 0x89, 0xcd,
+];
+const ORIG_WINDOWS_HAS_JOINED: &[u8] = &[
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53,
+    0x48, 0x81, 0xec, 0x10, 0x03, 0x00, 0x00,
+    0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48,
+];
+/// True when the installed binary still carries patch A's zero-Result stub
+/// (a pre-v5.3.6 chain) — used by the structural chain check so such installs
+/// are re-patched in place.
+pub fn hasjoined_stubbed(d: &[u8], is_elf: bool) -> bool {
+    let map_e = if is_elf { ElfMap::parse(d) } else { None };
+    let map_p = if is_elf { None } else { PeMap::parse(d) };
+    match has_joined_offset(d, is_elf, &map_e, &map_p) {
+        Some(fo) => {
+            let stub = if is_elf { STUB_LINUX } else { STUB_WINDOWS };
+            fo + stub.len() <= d.len() && &d[fo..fo + stub.len()] == stub
+        }
+        None => false,
+    }
+}
 
-// ---------------------------------------------------------------- patch A (license)
-fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> bool {
+/// Locate auth::has_joined (ELF: symtab symbol; PE: the caller anchor's
+/// direct call). Returns the file offset of the function start.
+fn has_joined_offset(d: &[u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> Option<usize> {
     if is_elf {
-        let map = match map_e { Some(m) => m, None => return false };
-        let inner = || -> Option<usize> {
+        let map = map_e.as_ref()?;
         // locate .symtab / .strtab via section headers
         let e_shoff = rd_u64(d, 0x28)?;
         let e_shentsize = rd_u16(d, 0x3A)? as usize;
         let e_shnum = rd_u16(d, 0x3C)? as usize;
-        let _e_shstrndx = rd_u16(d, 0x3E)?;
         let sh = |i: usize| -> Option<(u32, u32, u64, u64, u32, u64)> {
             let o = e_shoff as usize + i * e_shentsize;
             if o + 64 > d.len() { return None; }
@@ -283,21 +324,20 @@ fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<Pe
         let mut symtab: Option<(u64, u64, u64)> = None;
         let mut strtab_off: u64 = 0;
         for i in 0..e_shnum {
-            let (nm_i, typ, off, size, lnk, entsz) = match sh(i) { Some(x) => x, None => continue };
+            let (_nm_i, typ, off, size, lnk, entsz) = match sh(i) { Some(x) => x, None => continue };
             if typ == 2 && entsz > 0 && (lnk as usize) < e_shnum { // SHT_SYMTAB
                 symtab = Some((off, size, entsz));
-                if let Some((_, _, so, ss, _, _)) = sh(lnk as usize) { strtab_off = so; let _ = ss; }
+                if let Some((_, _, so, _ss, _, _)) = sh(lnk as usize) { strtab_off = so; }
                 break;
             }
-            let _ = nm_i;
         }
-        let (soff, ssize, sentsz) = match symtab { Some(x) => x, None => return None };
+        let (soff, ssize, sentsz) = symtab?;
         let mut target_va: Option<u64> = None;
         let mut off = soff as usize;
         let end = soff as usize + ssize as usize;
         while off + sentsz as usize <= end && off + sentsz as usize <= d.len() {
-            let name_idx = match rd_u32(d, off) { Some(v) => v as usize, None => break };
-            let value = match rd_u64(d, off + 8) { Some(v) => v, None => break };
+            let name_idx = rd_u32(d, off)? as usize;
+            let value = rd_u64(d, off + 8)?;
             let sstart = strtab_off as usize + name_idx;
             if sstart < d.len() {
                 if let Some(slen) = d[sstart..].iter().position(|&b| b == 0) {
@@ -306,27 +346,15 @@ fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<Pe
             }
             off += sentsz as usize;
         }
-        let va = match target_va { Some(v) => v, None => return None };
-        let fo = match map.va2off(va) { Some(o) => o as usize, None => return None };
-        if fo + STUB_LINUX.len() > d.len() { return None; }
-        // prologue sanity
-        let pro = &d[fo..(fo + 12).min(d.len())];
-        if !pro.starts_with(&[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81]) {
-            let stub12: &[u8] = &STUB_LINUX[..12];
-        if pro != stub12 { return None; }
-        }
-        Some(fo)
-        };
-        let Some(fo) = inner() else { return false };
-        replace_at(d, fo, STUB_LINUX);
-        true
+        let va = target_va?;
+        map.va2off(va).map(|o| o as usize)
     } else {
-        let map = match map_p { Some(m) => m, None => return false };
+        let map = map_p.as_ref()?;
         // anchor: cmp rax,-1 / je rel32 / cmp [rbp+d],-2 / jne rel32
         let pat = [0x48u8, 0x83, 0xF8, 0xFF, 0x0F, 0x84, b'?', b'?', b'?', b'?',
                    0x48, 0x83, 0xBD, b'?', b'?', b'?', b'?', 0xFE, 0x0F, 0x85];
         let hits = find_all_wc(d, &pat);
-        if hits.len() != 1 { return false; }
+        if hits.len() != 1 { return None; }
         let site = hits[0];
         // direct call (e8 rel32) to has_joined within [site-24, site-8]
         let mut call_off: Option<usize> = None;
@@ -336,24 +364,37 @@ fn patch_a(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<Pe
             if d[p] == 0xE8 { call_off = Some(p); break; }
             p -= 1;
         }
-        let co = match call_off { Some(c) => c, None => return false };
+        let co = call_off?;
         let rel = if co + 5 <= d.len() {
             i32::from_le_bytes([d[co+1], d[co+2], d[co+3], d[co+4]])
-        } else { return false };
-        let next_va = match map.off2va((co + 5) as u64) { Some(v) => v, None => return false };
+        } else { return None };
+        let next_va = map.off2va((co + 5) as u64)?;
         let fn_va = (next_va as i64 + rel as i64) as u64;
-        let fo = match map.va2off(fn_va) { Some(o) => o as usize, None => return false };
-        if fo + STUB_WINDOWS.len() > d.len() { return false; }
-        if &d[fo..fo + STUB_WINDOWS.len()] == STUB_WINDOWS { return true; } // idempotent
-        let head = &d[fo..(fo + 16).min(d.len())];
-        let looks_ok = find_from(head, &[0x48, 0x89, 0x4C, 0x24], 0).is_some()
-            || head[0] == 0x55 || head[0] == 0x53
-            || find_from(head, &[0x48, 0x89, 0xCB], 0).is_some()
-            || find_from(head, &[0x48, 0x83, 0xEC], 0).is_some();
-        if !looks_ok { return false; }
-        replace_at(d, fo, STUB_WINDOWS);
-        true
+        map.va2off(fn_va).map(|o| o as usize)
     }
+}
+
+// ---------------------------------------------------------------- patch A2 (undo license stub)
+/// v5.3.6 REPLACES patch A. Patch A zeroed auth::has_joined so offline
+/// invite-code sessions pass verification — but the zeroed Result made the
+/// host treat EVERY guest as the same all-zero-uuid player: guest #2 was
+/// kicked with "You logged in from another location" and zeroed profiles
+/// broke other players' skins. The session service (v5.1.6+) answers
+/// /session/hasJoined locally with a REAL profile (unique offline uuid per
+/// name), so the original engine code now succeeds without any stub. A2
+/// restores the original 26-byte prologue on binaries patched by older
+/// launchers; on vanilla bytes it is a no-op.
+fn patch_a2(d: &mut [u8], is_elf: bool, map_e: &Option<ElfMap>, map_p: &Option<PeMap>) -> bool {
+    let Some(fo) = has_joined_offset(d, is_elf, map_e, map_p) else { return false };
+    let (stub, orig) = if is_elf { (STUB_LINUX, ORIG_LINUX_HAS_JOINED) }
+                        else { (STUB_WINDOWS, ORIG_WINDOWS_HAS_JOINED) };
+    if fo + stub.len() > d.len() { return false; }
+    if &d[fo..fo + stub.len()] == stub {
+        replace_at(d, fo, orig);
+        return true;
+    }
+    // already restored (vanilla or a previous A2 run) — prologue must match
+    &d[fo..fo + orig.len()] == orig
 }
 
 // ---------------------------------------------------------------- patch U1/U2/U3
@@ -427,7 +468,7 @@ fn patch_u(d: &mut [u8], is_elf: bool) -> (bool, bool, bool) {
 ///   b9 ff ff 1f 00   mov ecx,0x1fffff   (kept)
 ///   b8 00 00 80 00   mov eax,0x800000   -> b8 00 00 00 02 (0x2000000)
 ///   48 0f 44 c1      cmovz rax,rcx
-fn patch_f(d: &mut [u8]) -> bool {
+pub fn patch_f(d: &mut [u8]) -> bool {
     let pat: &[u8] = &[0xb9, 0xff, 0xff, 0x1f, 0x00, 0xb8, 0x00, 0x00, 0x80, 0x00, 0x48, 0x0f, 0x44, 0xc1];
     let hits = find_all(d, pat);
     if hits.len() == 1 {
@@ -632,7 +673,7 @@ pub fn patch_port() -> u16 { 26230 }
 pub fn apply_all(data: &mut Vec<u8>, is_elf: bool, port: u16) -> PatchReport {
     let map_e = if is_elf { ElfMap::parse(data) } else { None };
     let map_p = if is_elf { None } else { PeMap::parse(data) };
-    let a = patch_a(data, is_elf, &map_e, &map_p);
+    let a = patch_a2(data, is_elf, &map_e, &map_p);
     // v5.1.9: patch B retired — see the header comment (NULL Arc deref when
     // auth::CURRENT is not initialized); patch U4 retired — its pattern hits
     // the bee pollination goal's state constructor on the Nov-22 nightly and
@@ -653,14 +694,14 @@ mod tests {
 
     // gold hashes are produced by patching the exact vanilla nightly client
     // with apply_all(.., patch_port()); update after an engine upgrade
-    // v5.3.1 chain = A, U1, U2, U3, D1-D4, E, F, G (B and U4 retired — see the
-    // header comment; U4 was the "End of stream" root cause; G is the
-    // ChatSessionUpdate RSA-4096 key cap fix, the v5.3.0 "End of stream")
-    const LINUX_EXPECTED: &str = "747cd9d17ec7241114f22ec1349455d67a112e339f15d42cd90c3d081483c91a";
-    const WIN_EXPECTED: &str = "1cab6b45824cf19e1905d706d35c8a38a7a5f53ca2eaec7c7d9c29a8951a79ce";
-    // the previous (v5.1.9) chain golds — patch G must be the ONLY delta
-    const LINUX_PRE_G: &str = "b4c930fea154442addefc63e43720342a89a6fb28483527135a3188cea6abc66";
-    const WIN_PRE_G: &str = "af4e10883e4aab3766b559c25dfd135888ab7b4762ea5e9fe04015bf697da230";
+    // v5.3.6 chain = A2 (original has_joined prologue restored), U1, U2, U3,
+    // D1-D4, E, F, G (B and U4 retired). On vanilla bytes A2 is a no-op, so
+    // the v5.3.6 golds differ from the v5.3.1 golds ONLY by the absent A stub.
+    const LINUX_EXPECTED: &str = "777a0289997821f4776cb9da8eb6887483d2e64aefc46f2ce6509d2b386a8f57";
+    const WIN_EXPECTED: &str = "927328fadcd45541b6a3a7aa2fa7b9b9a55421df4e7d0f9a6c9ae8d7b1145584";
+    // the previous chain golds — patch G must be the ONLY delta within a chain
+    const LINUX_PRE_G: &str = "bc725621461f5dc23a1eebb8663ab90d07edad2edcfa13b903a4c4ef1d58bd29";
+    const WIN_PRE_G: &str = "780a06c45d99fe02bd45caf2c2276f78fb5429455740652b3c4cb79345e23379";
 
     fn run(path: &str, is_elf: bool, expected: &str, pre_g: &str) {
         let data = match std::fs::read(path) {
@@ -686,7 +727,11 @@ mod tests {
         // reproduce the previous chain's gold — proving G is the sole delta.
         let mut buf3 = buf.clone();
         revert_g(&mut buf3, is_elf);
-        assert_eq!(crate::util::sha256_bytes(&buf3), pre_g, "reverted chain must match the pre-G gold");
+        let got_pre = crate::util::sha256_bytes(&buf3);
+        if got_pre != pre_g {
+            eprintln!("NEW PRE-G GOLD for {} (is_elf={}): {}", path, is_elf, got_pre);
+        }
+        assert_eq!(got_pre, pre_g, "reverted chain must match the pre-G gold");
         // port repoint sanity: the patched binary exposes its port and can be
         // repointed to any other 5-digit port and back
         let p0 = current_embedded_port(&buf).expect("embedded port readable");
