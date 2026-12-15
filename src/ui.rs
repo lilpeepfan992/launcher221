@@ -27,11 +27,22 @@ const COL_ACCENT_DARK: Color32 = Color32::from_rgb(60, 133, 39);
 const COL_TEXT_DIM: Color32 = Color32::from_rgb(160, 166, 175);
 const COL_ERR: Color32 = Color32::from_rgb(230, 120, 110);
 
-// Modrinth category chips (extended search)
-const CATS_MAPS: &[&str] = &["adventure", "minigame", "worldgen", "parkour", "puzzle",
-    "magic", "technology", "game-mechanics", "economy", "storage", "mobs", "decoration"];
-const CATS_PACKS: &[&str] = &["16x", "32x", "64x", "128x", "realistic", "cartoon",
-    "vanilla-like", "vanilla-plus", "audio", "fonts", "gui", "environment"];
+// Category chips (extended search) — v5.3.7: REAL slugs from the live APIs.
+// Maps: the 7 top-level CurseForge classId-17 categories (the old list
+// invented slugs CurseForge never had — most chips matched nothing).
+// Packs/Shaders: Modrinth /v2/tag/category, project_type resourcepack/shader.
+// Mods: the entry types the playhorizon.dev page prints.
+const CATS_MAPS: &[&str] = &["adventure", "creation", "game-map", "parkour",
+    "puzzle", "survival", "modded-world"];
+const CATS_PACKS: &[&str] = &["8x-", "16x", "32x", "48x", "64x", "128x", "256x", "512x+",
+    "audio", "blocks", "combat", "core-shaders", "cursed", "decoration", "entities",
+    "environment", "equipment", "fonts", "gui", "items", "locale", "modded",
+    "models", "realistic", "simplistic", "themed", "tweaks", "utility", "vanilla-like"];
+const CATS_SHADERS: &[&str] = &["atmosphere", "bloom", "cartoon", "colored-lighting",
+    "cursed", "fantasy", "foliage", "high", "low", "medium", "path-tracing", "pbr",
+    "potato", "realistic", "reflections", "screenshot", "semi-realistic", "shadows",
+    "vanilla-like"];
+const CATS_MODS: &[&str] = &["Mod", "Native mod"];
 
 // ---------------------------------------------------------------- snapshot
 pub struct Snap {
@@ -51,6 +62,7 @@ pub struct Snap {
     pub login_busy: bool,
     pub engine_files_ok: bool,
     pub local_skin: bool,
+    pub detail: Option<(CatalogKind, CatalogItem, crate::core::DetailState)>, // v5.3.7
 }
 
 pub fn snapshot(core: &SharedCore) -> Snap {
@@ -69,6 +81,7 @@ pub fn snapshot(core: &SharedCore) -> Snap {
         login_busy: c.login_busy,
         engine_files_ok: c.paths.client_bin.is_file() && c.paths.prepare_bin.is_file(),
         local_skin: c.local_skin.is_file(),
+        detail: c.detail.clone(),
     }
 }
 
@@ -106,6 +119,11 @@ enum Action {
     Probe,
     Dice(CatalogKind),      // 🎲 dice — random item from the section (v5.1.8)
     ClearDice(CatalogKind), // hide the dice banner
+    // v5.3.7: Modrinth-style detail pages + infinite scroll
+    OpenDetail { kind: CatalogKind, item: CatalogItem },
+    CloseDetail,
+    LoadMore(CatalogKind),
+    InstallVersion { kind: CatalogKind, version: crate::catalog::DetailVersion, title: String },
 }
 
 // ---------------------------------------------------------------- app
@@ -177,6 +195,8 @@ pub struct App {
     pub cat_mode: [bool; 4],
     pub local_path: [String; 4],
     pub picker: Option<FilePicker>,
+    // v5.3.7: the tab currently showing a detail page (None = the list)
+    pub detail_open: Option<CatalogKind>,
 }
 
 /// start_page: for tests and power users (launcher21 --page 3)
@@ -262,7 +282,7 @@ impl App {
             auth_login: String::new(), auth_password: String::new(),
             skin_url_field: String::new(), skin_path_field: String::new(), skin_nick_field: String::new(),
             cat_mode: [false; 4], local_path: [String::new(), String::new(), String::new(), String::new()],
-            picker: None }
+            picker: None, detail_open: None }
     }
 
     fn ensure_centered(&mut self, ctx: &egui::Context) {
@@ -556,6 +576,33 @@ impl App {
             }
             Action::Dice(kind) => run_job(self.core.clone(), self.net.clone(), self.echo, Job::RandomPick(kind)),
             Action::ClearDice(kind) => { if let Ok(mut c) = self.core.lock() { c.pages[kind.idx()].random_pick = None; } }
+            Action::OpenDetail { kind, item } => {
+                self.detail_open = Some(kind.clone());
+                if let Ok(mut c) = self.core.lock() {
+                    c.detail = Some((kind.clone(), item.clone(), crate::core::DetailState::Loading));
+                }
+                run_job(self.core.clone(), self.net.clone(), self.echo, Job::Detail(kind, item));
+            }
+            Action::CloseDetail => {
+                self.detail_open = None;
+                if let Ok(mut c) = self.core.lock() { c.detail = None; }
+            }
+            Action::LoadMore(kind) => {
+                // set loading synchronously: the UI may push several sentinel
+                // hits before the background thread even starts
+                let mut skip = false;
+                if let Ok(mut c) = self.core.lock() {
+                    let pg = &mut c.pages[kind.idx()];
+                    if pg.loading || !pg.searched_once || !pg.has_more() { skip = true; }
+                    else { pg.loading = true; }
+                }
+                if !skip {
+                    run_job(self.core.clone(), self.net.clone(), self.echo, Job::LoadMore(kind));
+                }
+            }
+            Action::InstallVersion { kind, version, title } =>
+                run_job(self.core.clone(), self.net.clone(), self.echo,
+                        Job::InstallVersion { kind, version, title }),
             Action::Reinstall => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Reinstall),
             Action::Probe => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Probe),
         }
@@ -842,6 +889,13 @@ impl App {
             return;
         }
 
+        // ---------------- v5.3.7: the detail page replaces the list when open
+        if self.detail_open.as_ref() == Some(&kind)
+            && s.detail.as_ref().map(|(k, _, _)| k == &kind).unwrap_or(false) {
+            self.ui_detail(ui, s, actions, kind);
+            return;
+        }
+
         // ---------------- catalog download mode (search UI as before)
         let pg = &s.pages[idx];
         // auto-search on first open
@@ -895,8 +949,13 @@ impl App {
                     }
                 });
         });
-        // category chips (extended search) — Modrinth-backed pages only
-        let cats: &[&str] = match kind { CatalogKind::Maps => CATS_MAPS, CatalogKind::Packs => CATS_PACKS, _ => &[] };
+        // category chips (extended search) — ALL catalog pages have real
+        // categories now (v5.3.7): Modrinth packs + shaders (live slugs),
+        // CurseForge maps (real classId-17 categories), Horizon mods (types)
+        let cats: &[&str] = match kind {
+            CatalogKind::Maps => CATS_MAPS, CatalogKind::Packs => CATS_PACKS,
+            CatalogKind::Shaders => CATS_SHADERS, CatalogKind::Mods => CATS_MODS,
+        };
         if !cats.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for c in cats {
@@ -930,6 +989,10 @@ impl App {
                         if ui.add(egui::Button::new(RichText::new("Install").strong())).clicked() {
                             actions.push(Action::Install { kind: kind.clone(), item: pick.clone() });
                         }
+                        // v5.3.7: the dice pick gets the same detail page
+                        if ui.button("Details").clicked() {
+                            actions.push(Action::OpenDetail { kind: kind.clone(), item: pick.clone() });
+                        }
                         if ui.small_button("Hide").clicked() {
                             actions.push(Action::ClearDice(kind.clone()));
                         }
@@ -959,7 +1022,17 @@ impl App {
                         }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&it.title).strong().size(17.0_f32));
+                                // v5.3.7: the title opens the Modrinth-style
+                                // detail page — "подробная инфа при нажатии"
+                                let r = ui.add(egui::Label::new(
+                                    RichText::new(&it.title).strong().size(17.0_f32))
+                                    .sense(egui::Sense::click()));
+                                if r.clicked() {
+                                    actions.push(Action::OpenDetail { kind: kind.clone(), item: it.clone() });
+                                }
+                                if r.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
                                 if !it.author.is_empty() {
                                     ui.label(RichText::new(it.author.clone()).small().color(COL_TEXT_DIM));
                                 }
@@ -978,9 +1051,33 @@ impl App {
                                     }
                                 }
                             }
+                            if ui.small_button("Details").clicked() {
+                                actions.push(Action::OpenDetail { kind: kind.clone(), item: it.clone() });
+                            }
                         });
                     });
                 });
+            }
+            // v5.3.7: infinite scroll — when the sentinel row at the end of
+            // the list becomes visible, the next page is fetched and APPENDED
+            // (maps, resource packs, shaders — and mods, same machinery)
+            if pg.has_more() && pg.error.is_empty() {
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 2.0_f32), egui::Sense::hover());
+                let near = ui.clip_rect().intersects(
+                    rect.expand2(Vec2::new(0.0_f32, 140.0_f32)));
+                if near && !pg.loading {
+                    actions.push(Action::LoadMore(kind.clone()));
+                }
+            }
+            if pg.loading {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(RichText::new("Loading more...").color(COL_TEXT_DIM));
+                });
+            } else if !pg.has_more() && pg.total > 20 {
+                ui.label(RichText::new(format!("End of the list — all {} results shown", pg.total))
+                    .small().color(COL_TEXT_DIM));
             }
         });
 
@@ -1006,6 +1103,191 @@ impl App {
                 actions.push(Action::PageSearch { kind: kind.clone() });
             }
         });
+    }
+
+    // --------------------------------------------------------- detail page
+    /// v5.3.7: the Modrinth-style project page — everything about the project
+    /// in one place: full description, counters, dates, license, links,
+    /// gallery, categories and the version list with per-version install.
+    fn ui_detail(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>, kind: CatalogKind) {
+        let Some((dk, item, state)) = &s.detail else {
+            self.detail_open = None;
+            return;
+        };
+        if dk != &kind { self.detail_open = None; return; }
+        let item = item.clone();
+        let mut go_back = false;
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("← Back").strong()).clicked() {
+                go_back = true;
+            }
+            ui.heading(pg_title(&kind));
+        });
+        if go_back {
+            actions.push(Action::CloseDetail);
+            return;
+        }
+        ui.separator();
+        match state {
+            crate::core::DetailState::Loading => {
+                ui.horizontal(|ui| { ui.add(egui::Spinner::new()); ui.label("Loading the project page..."); });
+                return;
+            }
+            crate::core::DetailState::Failed(e) => {
+                ui.label(RichText::new(format!("Failed to load the project page: {}", e)).color(COL_ERR));
+                return;
+            }
+            crate::core::DetailState::Loaded(d) => {
+                let d: &crate::catalog::CatalogDetail = d;
+                // ---- header: icon + title + counters
+                ui.horizontal(|ui| {
+                    if !d.icon_url.is_empty() {
+                        if let Some((rgba, size)) = s.icon_pixels.get(&d.icon_url) {
+                            if size[0] > 0 && size[1] > 0 {
+                                let tex = ui.ctx().load_texture(&d.icon_url,
+                                    egui::ColorImage::from_rgba_unmultiplied(*size, rgba),
+                                    egui::TextureOptions::default());
+                                ui.add(egui::Image::new(&tex).max_size(Vec2::splat(72.0_f32)));
+                            }
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&d.title).strong().size(24.0_f32));
+                        let mut meta = String::new();
+                        if !d.author.is_empty() { meta = format!("by {}", d.author); }
+                        meta = format!("{} · {} downloads", meta, crate::util::fmt_downloads(d.downloads));
+                        if d.follows > 0 { meta = format!("{} · {} followers", meta, crate::util::fmt_downloads(d.follows)); }
+                        ui.label(RichText::new(meta).color(COL_TEXT_DIM));
+                        let mut extra = String::new();
+                        if !d.license.is_empty() { extra = format!("License: {}", d.license); }
+                        if !d.published.is_empty() { extra = format!("{} · published {}", extra, d.published); }
+                        else if !d.updated.is_empty() { extra = format!("{} · updated {}", extra, d.updated); }
+                        if !d.updated.is_empty() && !extra.contains("updated") {
+                            extra = format!("{} · updated {}", extra, d.updated);
+                        }
+                        if !extra.trim().is_empty() { ui.label(RichText::new(extra).small().color(COL_TEXT_DIM)); }
+                        // Modrinth: which sides the pack supports
+                        if !d.client_side.is_empty() || !d.server_side.is_empty() {
+                            ui.label(RichText::new(format!("client: {} · server: {}",
+                                if d.client_side.is_empty() { "?" } else { &d.client_side },
+                                if d.server_side.is_empty() { "?" } else { &d.server_side }))
+                                .small().color(COL_TEXT_DIM));
+                        }
+                    });
+                });
+                ui.add_space(4.0_f32);
+                // ---- action row
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Install latest").strong())).clicked() {
+                        actions.push(Action::Install { kind: kind.clone(), item: item.clone() });
+                    }
+                    if !d.page_url.is_empty() && ui.button("Open page in browser").clicked() {
+                        actions.push(Action::OpenUrl(d.page_url.clone()));
+                    }
+                    if !d.source_url.is_empty() && ui.button("Source").clicked() {
+                        actions.push(Action::OpenUrl(d.source_url.clone()));
+                    }
+                });
+                // ---- categories
+                if !d.categories.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &d.categories {
+                            if c.is_empty() { continue; }
+                            ui.add(egui::Button::new(RichText::new(c).size(12.0_f32)).fill(COL_PANEL)
+                                .small());
+                        }
+                    });
+                }
+                // ---- gallery (thumbnails share the icon cache)
+                let thumbs: Vec<&String> = d.gallery.iter().take(6).collect();
+                if !thumbs.is_empty() {
+                    ui.add_space(2.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        for g in thumbs {
+                            if s.icon_failed.contains(g) { continue; }
+                            if let Some((rgba, size)) = s.icon_pixels.get(g) {
+                                if size[0] > 0 && size[1] > 0 {
+                                    let tex = ui.ctx().load_texture(g.as_str(),
+                                        egui::ColorImage::from_rgba_unmultiplied(*size, rgba),
+                                        egui::TextureOptions::default());
+                                    let r = ui.add(egui::Image::new(&tex)
+                                        .max_size(Vec2::new(132.0_f32, 84.0_f32)));
+                                    if r.clicked() { actions.push(Action::OpenUrl(g.clone())); }
+                                }
+                            } else {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(132.0_f32, 84.0_f32), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 4.0_f32, COL_PANEL);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0_f32);
+                ui.separator();
+                // ---- description (full body)
+                ui.label(RichText::new("ABOUT").strong().color(COL_TEXT_DIM).size(13.0_f32));
+                egui::ScrollArea::vertical().auto_shrink(false)
+                    .max_height((ui.available_height() * 0.42_f32).max(140.0_f32))
+                    .show(ui, |ui| {
+                        let mut body = if d.body.is_empty() { d.desc.clone() } else { d.body.clone() };
+                        if body.is_empty() {
+                            ui.label(RichText::new("(no description)").color(COL_TEXT_DIM));
+                        } else {
+                            ui.add(egui::TextEdit::multiline(&mut body)
+                                .desired_rows(6)
+                                .desired_width(ui.available_width())
+                                .interactive(false)
+                                .frame(false));
+                        }
+                    });
+                ui.separator();
+                // ---- versions
+                ui.label(RichText::new("VERSIONS").strong().color(COL_TEXT_DIM).size(13.0_f32));
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    for v in &d.versions {
+                        egui::Frame::default().fill(COL_CARD).inner_margin(6.0_f32).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&v.name).strong());
+                                        if !v.date.is_empty() {
+                                            ui.label(RichText::new(v.date.clone()).small().color(COL_TEXT_DIM));
+                                        }
+                                    });
+                                    let mut row = String::new();
+                                    if v.size > 0 { row = format!("{} · {}", row, crate::util::fmt_downloads(v.size)); }
+                                    if !v.filename.is_empty() { row = format!("{} · {}", row, v.filename); }
+                                    if !v.game_versions.is_empty() {
+                                        row = format!("{} · {}", row, v.game_versions.join(", "));
+                                    }
+                                    if !v.loaders.is_empty() {
+                                        row = format!("{} · {}", row, v.loaders.join(", "));
+                                    }
+                                    if row.starts_with(" · ") { row = row[3..].to_string(); }
+                                    if !row.is_empty() {
+                                        ui.label(RichText::new(row).small().color(COL_TEXT_DIM));
+                                    }
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Install").clicked() {
+                                        actions.push(Action::InstallVersion {
+                                            kind: kind.clone(), version: v.clone(),
+                                            title: d.title.clone(),
+                                        });
+                                    }
+                                    if !v.url.is_empty() && ui.small_button("Download").clicked() {
+                                        actions.push(Action::OpenUrl(v.url.clone()));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    if d.versions.is_empty() {
+                        ui.label(RichText::new("(no releases listed)").color(COL_TEXT_DIM));
+                    }
+                });
+            }
+        }
     }
 
     // ------------------------------------------------- manual content install
