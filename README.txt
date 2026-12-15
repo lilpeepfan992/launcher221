@@ -1,5 +1,37 @@
-launcher21 v5.3.6 — friends finally see your skin; third-player kick diagnosed
-=========================================================================
+launcher21 v5.3.8 — the friend's skin ACTUALLY renders; catalog never hangs; details page scroll fixed
+=========================================================================================
+
+WHAT'S NEW IN 5.3.8 (SKIN IDENTITY UNIFICATION; WATCHDOG; ONE-SCROLL DETAILS)
+---------------------------
+1. FRIEND'S SKIN, part 4 — THE ACTUAL ROOT CAUSE FOUND AND FIXED. The skinsrv
+   log already proved the guest profile AND the png reach the engine (the /t/
+   fetch, png=1503, 64x64) — yet the model stayed default. Engine forensics +
+   the v5.3.6 ground truth explain why: the host's lan world assigns EVERY
+   player the OFFLINE uuid of their name (offline_uuid(name)) as the in-game
+   identity, but /session/hasJoined answered with the ELY account uuid. The
+   join/tab-list profile therefore disagreed with the in-game entity: the
+   downloaded texture was bound to an identity nobody rendered. hasJoined now
+   answers with the IN-GAME identity (offline uuid of the joining name) while
+   keeping the REAL ely.by skin/model — the payload profileId, the cached
+   profile copies and getProfileById answers all carry the identity they are
+   asked for, end to end. Diagnostics upgraded: the log line is now
+   "INFO has-joined name=... uuid=<in-game> ely=<ely account>".
+2. CATALOG "LOADING FOREVER" FIXED. ureq's timeout does not cover DNS
+   resolution — a stuck resolver (a common cause of a tab sitting on Loading
+   for minutes) now gets a HARD 20 s watchdog: the request is abandoned with
+   a clear error instead of hanging, every catalog fetch (Modrinth,
+   CurseForge, playhorizon.dev, detail pages, version lists) is covered. The
+   spinner shows the elapsed seconds. Also fixed an infinite-scroll edge
+   case: a page with zero NEW items (all duplicates) used to re-fire
+   LoadMore forever; the raw position now always advances.
+3. DETAILS PAGE SCROLL FIXED. The project page stacked TWO inner scroll
+   areas (description + versions) and a self-scrolling text box; the same
+   wheel tick moved all of them at once ("если двигаю колесико — двигается
+   всё"). The page now scrolls as ONE surface, like the Modrinth site:
+   header, gallery, description and versions all together.
+4. 60 tests green: the identity tests re-aimed at the in-game uuid
+   (hasJoined + getProfileById + payload profileId), both cached copies
+   checked (ely copy keeps the ely id, offline copy carries the offline id).
 
 WHAT'S NEW IN 5.3.6 (UNIQUE GUEST IDENTITIES — "You logged in from another
 location" GONE; SKINS VISIBLE TO OTHERS)
