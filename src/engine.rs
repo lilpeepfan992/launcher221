@@ -220,14 +220,15 @@ fn repoint_client_port(core: &SharedCore, data: &mut Vec<u8>) -> bool {
 }
 
 pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
-    let (client_bin, game_dir, logs_dir) = {
+    let (client_bin, bin_dir, game_dir, logs_dir) = {
         let mut c = core.lock().unwrap();
         // fresh launch: forget the previous exit/crash state
         c.game_exit.clear();
         c.game_crashed = false;
         c.crash_report = None;
         c.crash_tail.clear();
-        (c.paths.client_bin.clone(), c.paths.game_dir.clone(), c.paths.logs_dir.clone())
+        (c.paths.client_bin.clone(), c.paths.bin_dir.clone(),
+         c.paths.game_dir.clone(), c.paths.logs_dir.clone())
     };
     mkdir_p(&logs_dir);
     ensure_brand_pack(core);
@@ -239,13 +240,34 @@ pub fn launch_horizon_client(core: &SharedCore, sess: &SessionInfo) -> bool {
         let patched = crate::github::client_patched_bytes(&client_data);
         let emb = crate::engine_patch::current_embedded_port(&client_data);
         if patched {
-            say(core, &format!("Engine patch chain: OK (100-player limit, offline sessions, skins on 127.0.0.1:{})",
+            say(core, &format!("Engine patch chain: OK (unique guest identities, 100-player limit, skins on 127.0.0.1:{})",
                 emb.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
-        } else {
-            say(core, "Warning: the engine client is NOT launcher21-patched (skins + 100-player limit inactive). It will be re-patched on the next launch.");
-        }
-        if patched {
             repoint_client_port(core, &mut client_data);
+        } else {
+            // v5.3.6: SELF-HEAL instead of a warning. A client installed by a
+            // pre-v5.3.6 launcher still carries the patch-A zero-uuid stub —
+            // worlds hosted by such a client kick an existing friend with
+            // "You logged in from another location" when a second guest joins
+            // (every guest got the same all-zero uuid). The patch chain is
+            // idempotent, so re-running it on the installed binary applies
+            // exactly the missing steps — no 173 MB re-download.
+            say(core, "Engine patch chain incomplete — repairing in place...");
+            let is_elf = client_data.starts_with(b"\x7fELF");
+            let rep = crate::engine_patch::apply_all(&mut client_data, is_elf,
+                                                     crate::engine_patch::patch_port());
+            if rep.all_ok() && crate::github::client_patched_bytes(&client_data) {
+                if crate::util::write_file(&client_bin, &client_data) {
+                    crate::github::refresh_client_stamp(&bin_dir, &client_bin, Some(&client_data));
+                    say(core, "Engine patch chain repaired: unique guest identities, 100-player limit, skins proxy, frame cap, chat key cap — all ON.");
+                    repoint_client_port(core, &mut client_data);
+                } else {
+                    say(core, "Warning: the engine client is NOT launcher21-patched and the repair could not be written (file locked by a running game?).");
+                }
+            } else {
+                // e.g. the engine archive changed upstream and the patterns no
+                // longer match: say exactly what breaks so the user can act.
+                say(core, &format!("Warning: engine patch repair failed ({}). Use Reinstall engine in the launcher to fix it.", rep.failed()));
+            }
         }
     }
     let (w, h, fullscreen, server) = {
