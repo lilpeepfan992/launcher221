@@ -1,0 +1,391 @@
+diff --git a/.gitignore b/.gitignore
+index 66cae63..aab79d0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,4 @@ data/
+ *.pre*
+ *.tmp
+ src/assets/
++Cargo.lock
+diff --git a/Cargo.toml b/Cargo.toml
+index cacd361..79d3af1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "launcher21"
+-version = "5.3.9"
++version = "5.3.10"
+ edition = "2021"
+ description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
+ [profile.release]
+diff --git a/src/engine.rs b/src/engine.rs
+index 5ad07ec..a1d23f0 100644
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -193,6 +193,14 @@ fn ensure_brand_pack(core: &SharedCore) {
+ /// port was taken on this machine (another launcher copy, a Windows reserved
+ /// port range), the skin service silently binds another one and skins of all
+ /// players stop loading. Rewriting the 5-digit port in place is same-size.
++/// v5.3.10 (H1 / gate #2): the launch repoint is SPLIT —
++///   * session sites (discovery/profile/realms) follow the live skinsrv port
++///     (identity flows hit THIS instance's skinsrv);
++///   * texture templates follow core.texture_port: the fixed texture port
++///     26230 in the normal case (profile urls written by ANY local instance
++///     and by remote hosts carry 26230, the engine's template check passes by
++///     construction and downloads land on the local skinsrv cache), or this
++///     instance's own port in the per-instance fallback (pre-5.3.10 behavior).
+ /// v5.1.5b: operates on the ALREADY loaded bytes (the launch used to read the
+ /// ~173 MB binary twice — once for diagnostics, once here), and refreshes the
+ /// verified-client stamp so the next launch skips the full hash.
+@@ -205,15 +213,25 @@ fn repoint_client_port(core: &SharedCore, data: &mut Vec<u8>) -> bool {
+         Some(p) => p,
+         None => return false, // not patched / unknown layout — nothing to do
+     };
+-    let port = { let c = core.lock().unwrap(); c.skinsrv_port };
+-    if cur == port { return false; }
+-    if !crate::engine_patch::repoint_port(data, port) {
+-        say(core, &format!("Warning: could not repoint the engine to skin service port {}", port));
+-        return false;
++    let (port, tport) = {
++        let c = core.lock().unwrap();
++        (c.skinsrv_port, if c.texture_port != 0 { c.texture_port } else { c.skinsrv_port })
++    };
++    let mut changed = false;
++    if cur != port {
++        if !crate::engine_patch::repoint_port(data, port) {
++            say(core, &format!("Warning: could not repoint the engine to skin service port {}", port));
++            return false;
++        }
++        changed = true;
+     }
++    // v5.3.10: texture templates — normalize to the fixed texture port (or
++    // repoint to the live port in per-instance mode). No-op when already there.
++    changed |= crate::engine_patch::repoint_texture_port(data, tport);
++    if !changed { return false; }
+     if crate::util::write_file(&client_bin, data) {
+         crate::github::refresh_client_stamp(&bin_dir, &client_bin, Some(data));
+-        say(core, &format!("Engine skin service repointed to port {} (was {})", port, cur));
++        say(core, &format!("Engine ports set: session {} , textures {} (fixed texture port keeps friend skins working across launcher copies)", port, tport));
+         return true;
+     }
+     false
+diff --git a/src/engine_patch.rs b/src/engine_patch.rs
+index 0da8ddd..718669c 100644
+--- a/src/engine_patch.rs
++++ b/src/engine_patch.rs
+@@ -112,7 +112,12 @@ impl PatchReport {
+ /// v5.3.6: patch-chain identity. Bump whenever the chain changes; the launcher
+ /// stamps the installed engine with it and re-patches (locally, no re-download)
+ /// when the stamp does not match.
+-pub const CHAIN_ID: &str = "5.3.6-a2";
++/// v5.3.10 (H1): no new BYTE patch — the gate-#2 fix is the fixed texture
++/// port policy (launch-time repoint split: session sites follow the live
++/// skinsrv port, texture templates stay on 26230). The bump forces every
++/// installed engine through the (idempotent) chain once, which normalizes
++/// template ports an older launcher may have moved off 26230.
++pub const CHAIN_ID: &str = "5.3.10-h1";
+ 
+ // ---------------------------------------------------------------- mappings
+ struct ElfMap { segs: Vec<(u64, u64, u64)> } // (off, va, size)
+@@ -568,25 +573,78 @@ pub fn current_embedded_port(d: &[u8]) -> Option<u16> {
+ }
+ 
+ /// Rewrite the embedded skin-service port in an ALREADY patched client.
+-/// All URL/template sites share the "127.0.0.1:<port>/" prefix; both the
+-/// old and the new port are 5-digit, so the rewrite is strictly same-size.
+-/// Returns true when the binary now points at `port`.
++/// v5.3.10 (H1 / fixed texture port): ONLY the session sites are repointed
++/// here — discovery (`/minecraft/client` x2), profile (`/minecraft/profile`)
++/// and Realms (`/realmsAA`). The texture templates
++/// (`127.0.0.1:<p>/t/zzz…`) are managed separately by
++/// `repoint_texture_port()` — see its doc for the gate-#2 story.
++/// Returns true when every session site now points at `port`.
+ pub fn repoint_port(d: &mut [u8], port: u16) -> bool {
+-    let Some(old) = current_embedded_port(d) else { return false };
+-    if old == port { return true; }
+-    let old_s = format!("127.0.0.1:{}/", old);
+-    let new_s = format!("127.0.0.1:{}/", port);
+-    let oldb = old_s.as_bytes();
+-    let newb = new_s.as_bytes();
+-    if oldb.len() != newb.len() { return false; }
+-    let mut n = 0usize;
++    let old = match current_embedded_port(d) { Some(p) => p, None => return false };
++    if old != port {
++        let oldb = format!("127.0.0.1:{}/", old).into_bytes();
++        let newb = format!("127.0.0.1:{}/", port).into_bytes();
++        if oldb.len() != newb.len() { return false; }
++        let mut i = 0usize;
++        while let Some(p) = find_from(d, &oldb, i) {
++            // session sites only — never touch `/t/` (texture) sites.
++            // oldb ends with '/', so the suffixes below carry no leading slash.
++            let after = &d[p + oldb.len()..];
++            if after.starts_with(b"minecraft/client")
++                || after.starts_with(b"minecraft/profile")
++                || after.starts_with(b"realmsAA") {
++                replace_at(d, p, &newb);
++            }
++            i = p + newb.len();
++        }
++    }
++    current_embedded_port(d) == Some(port)
++        && find_all(d, format!("127.0.0.1:{}/minecraft/client", port).as_bytes()).len() >= 2
++        && find_all(d, format!("127.0.0.1:{}/minecraft/profile", port).as_bytes()).len() >= 1
++        && find_all(d, format!("127.0.0.1:{}/realmsAA", port).as_bytes()).len() >= 1
++}
++
++/// v5.3.10 (H1): repoint the TEXTURE templates (`127.0.0.1:<p>/t/…`) to
++/// `tport`. Ground truth (v5.3.5 disassembly, re-verified for the two-gate
++/// analysis): the engine validates every profile-provided texture url with
++/// `bcmp(url, binary_template, 39..40)` BEFORE parsing the texture id, and
++/// builds the actual download url as binary_template + id. The template port
++/// must therefore agree with the port the SKINSRV writes into profile urls —
++/// NOT with this instance's session port. The launcher's fixed-port policy
++/// keeps both at 26230 (the first skinsrv on the machine, guaranteed alive
++/// while any local copy plays, and present on every machine), which removes
++/// the second skin gate completely: a joiner now accepts the host's urls and
++/// downloads them from the local skinsrv cache.
++/// Returns true when bytes were changed.
++pub fn repoint_texture_port(d: &mut [u8], tport: u16) -> bool {
++    const HOST: &[u8] = b"http://127.0.0.1:";
++    let repl = format!("{:05}", tport).into_bytes();
++    if repl.len() != 5 { return false; }
++    let mut changed = false;
+     let mut i = 0usize;
+-    while let Some(p) = find_from(d, oldb, i) {
+-        replace_at(d, p, newb);
+-        n += 1;
+-        i = p + newb.len();
++    while let Some(p) = find_from(d, HOST, i) {
++        let s = p + HOST.len();
++        let e = s + 5;
++        if e + 3 <= d.len()
++            && d[s..e].iter().all(|b| b.is_ascii_digit())
++            && &d[e..e + 3] == b"/t/" {
++            if d[s..e] != repl[..] {
++                replace_at(d, s, &repl);
++                changed = true;
++            }
++            i = e + 3;
++        } else {
++            i = p + HOST.len();
++        }
+     }
+-    n >= 5 && current_embedded_port(d) == Some(port)
++    changed
++}
++
++/// v5.3.10 (H1): templates must point at the fixed texture port (26230).
++/// Migrates binaries whose templates an older launcher repointed to another
++/// instance port (the pre-5.3.10 launch-time repoint covered `/t/` too).
++pub fn normalize_texture_port(d: &mut [u8]) -> bool {
++    repoint_texture_port(d, patch_port())
+ }
+ 
+ // ---------------------------------------------------------------- patches D1/D2
+@@ -775,4 +833,132 @@ mod tests {
+ 
+     #[test]
+     fn windows_chain_matches_gold() { run("/tmp/l21-fixtures/win-client-vanilla.exe", false, WIN_EXPECTED, WIN_PRE_G); }
++
++    /// v5.3.10 (H1): the launch-time repoint must split SESSION sites (move
++    /// with the live skinsrv port) from TEXTURE template sites (stay on the
++    /// fixed texture port). Built on a synthetic binary: no engine fixture
++    /// needed, only the byte patterns repoint_port touches.
++    #[test]
++    fn repoint_splits_session_and_texture_ports() {
++        let tp = patch_port(); // 26230
++        let mk = || -> Vec<u8> {
++            let mut v = Vec::new();
++            v.extend_from_slice(b"https://discovery.minecraftservices.com/minecraft/clientXX");
++            let p = format!("http://127.0.0.1:{}/t/zzzzzzzzzzzzzzzK", tp);
++            v.extend_from_slice(p.as_bytes());
++            v.extend_from_slice(format!("http://127.0.0.1:{}/minecraft/client", tp).as_bytes());
++            v.extend_from_slice(format!("http://127.0.0.1:{}/minecraft/client", tp).as_bytes());
++            v.extend_from_slice(format!("http://127.0.0.1:{}/minecraft/profile", tp).as_bytes());
++            v.extend_from_slice(format!("http://127.0.0.1:{}/realmsAA", tp).as_bytes());
++            v.extend_from_slice(b"tail-padding-0123456789");
++            v
++        };
++        // current_embedded_port needs a discovery-shaped site the launcher
++        // recognizes: "127.0.0.1:<5d>/minecraft/client"
++        let mut d = mk();
++        assert_eq!(current_embedded_port(&d), Some(tp), "synthetic fixture must parse");
++        // templates in place
++        let tpl = format!("http://127.0.0.1:{}/t/zzzzzzzzzzzzzzzK", tp);
++        assert_eq!(find_all(&d, tpl.as_bytes()).len(), 1);
++
++        // 1) session repoint to a second instance's port: /t/ stays 26230
++        assert!(repoint_port(&mut d, 26231), "session repoint must succeed");
++        assert_eq!(current_embedded_port(&d), Some(26231));
++        assert_eq!(find_all(&d, tpl.as_bytes()).len(), 1, "texture template must NOT move with the session port");
++        assert_eq!(find_all(&d, b"127.0.0.1:26231/minecraft/client").len(), 2);
++        assert_eq!(find_all(&d, b"127.0.0.1:26231/minecraft/profile").len(), 1);
++        assert_eq!(find_all(&d, b"127.0.0.1:26231/realmsAA").len(), 1);
++
++        // 2) texture repoint: only the /t/ site moves, session sites stay
++        assert!(repoint_texture_port(&mut d, 26232), "texture repoint must change bytes");
++        assert_eq!(find_all(&d, b"127.0.0.1:26232/t/").len(), 1);
++        assert_eq!(current_embedded_port(&d), Some(26231), "session port untouched by texture repoint");
++
++        // 3) normalize back to the fixed texture port
++        assert!(normalize_texture_port(&mut d), "normalize must change bytes");
++        assert_eq!(find_all(&d, tpl.as_bytes()).len(), 1, "templates back at the fixed texture port");
++
++        // 4) normalize is a no-op when already at the fixed port
++        let mut d2 = mk();
++        assert!(!normalize_texture_port(&mut d2), "normalize must be a no-op at the fixed port");
++        // 5) session repoint back to the fixed port
++        assert!(repoint_port(&mut d, tp), "session repoint back");
++        assert_eq!(current_embedded_port(&d), Some(tp));
++    }
++
++    /// v5.3.10 (H1, THE gate-#2 regression test): run the real patch chain on
++    /// the real vanilla engine, then simulate the SECOND launcher instance's
++    /// launch (session sites repointed to its own port). The engine's texture
++    /// gate is `bcmp(url, binary_template, 39..40)` — this test evaluates that
++    /// exact comparison for a profile url the launcher writes in fixed-port
++    /// mode and asserts it PASSES, both for the host (templates 26230, urls
++    /// 26230) and for the joiner (templates 26230, urls 26230 written by the
++    /// HOST's skinsrv). The joiner's engine then downloads
++    /// binary_template + id — always the local skinsrv cache.
++    #[test]
++    fn engine_template_gate_passes_for_foreign_profile_urls() {
++        let tgz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/horizon-linux-x86_64.tar.gz");
++        if !tgz.is_file() { eprintln!("engine bundle absent, skip"); return; }
++        let tar = flate2::read::GzDecoder::new(std::fs::File::open(&tgz).unwrap());
++        let mut arc = tar::Archive::new(tar);
++        let mut d: Option<Vec<u8>> = None;
++        for e in arc.entries().unwrap() {
++            let e = e.unwrap();
++            if e.path().unwrap().to_string_lossy().ends_with("horizon-client") {
++                let mut e = e;
++                let mut v = Vec::new();
++                std::io::Read::read_to_end(&mut e, &mut v).unwrap();
++                d = Some(v);
++                break;
++            }
++        }
++        let Some(mut d) = d else { eprintln!("horizon-client not in bundle, skip"); return; };
++        let rep = apply_all(&mut d, true, patch_port());
++        assert!(rep.all_ok(), "patch chain incomplete: {}", rep.failed());
++
++        // the fixed texture port is baked into both templates
++        let tpl25 = format!("http://127.0.0.1:{}/t/", patch_port());
++        assert_eq!(find_all(&d, tpl25.as_bytes()).len(), 2, "both templates at the fixed texture port");
++
++        // The engine (services_profile_textures, v5.3.5 disassembly): for each
++        // template builds `base + n_z z's + FILLER` (the {textureId} 11-char
++        // placeholder replaced by one 'z' — live ground truth) and runs
++        // bcmp(url, replaced, replaced.len()). Our profile urls are
++        // base + 15 z + key, so the compare must pass for BOTH sites.
++        let key = "88c4a55d0123456789abcdef01234567";
++        let url = format!("{}{}{}", tpl25, crate::skinsrv::TEMPLATE_PAD, key);
++        let sites = find_all(&d, tpl25.as_bytes());
++        for &s in &sites {
++            let mut z = 0usize;
++            while d[s + 25 + z] == b'z' { z += 1; }
++            assert_eq!(d[s + 25 + z], b'{', "patched template site must keep its placeholder");
++            let mut replaced = Vec::new();
++            replaced.extend_from_slice(&d[s..s + 25]);
++            for _ in 0..=z { replaced.push(b'z'); }
++            assert_eq!(&url.as_bytes()[..replaced.len()], &replaced[..],
++                       "engine bcmp(url, replaced-template, len) must pass for our url shape");
++        }
++
++        // --- joiner: the launch repoints session sites to its own port while
++        // the texture templates STAY at the fixed port (fixed mode calls
++        // repoint_texture_port(.., 26230) — a no-op here); the host's property
++        // urls (written with the fixed texture port) still pass the gate.
++        assert!(repoint_port(&mut d, 26231), "joiner session repoint");
++        assert!(!repoint_texture_port(&mut d, patch_port()),
++                "fixed mode must not move texture templates (already at 26230)");
++        let sites = find_all(&d, tpl25.as_bytes());
++        assert_eq!(sites.len(), 2, "joiner templates still at the fixed texture port");
++        for &s in &sites {
++            let mut z = 0usize;
++            while d[s + 25 + z] == b'z' { z += 1; }
++            let mut replaced = Vec::new();
++            replaced.extend_from_slice(&d[s..s + 25]);
++            for _ in 0..=z { replaced.push(b'z'); }
++            assert_eq!(&url.as_bytes()[..replaced.len()], &replaced[..],
++                       "joiner gate must accept the host's fixed-port profile url");
++        }
++        // and the joiner's download lands on its LOCAL skinsrv cache:
++        // binary_template + id — assert the id carries over unchanged
++        assert!(url.ends_with(key), "the texture id is the last path segment");
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index d632ba9..7388d04 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -87,6 +87,14 @@ fn main() {
+     let echo_stdout = is_cli || args.iter().any(|a| a == "--echo");
+ 
+     let p = paths::AppPaths::init();
++    // v5.3.10 (H1 rig): --base overrides the launcher home (two instances on
++    // one machine, one per directory). Must happen BEFORE Core::new so cfg and
++    // session files load from the overridden base.
++    let p = if let Some(b) = arg_value(&args, "--base") {
++        let bp = std::path::PathBuf::from(&b);
++        let _ = std::fs::create_dir_all(&bp);
++        paths::AppPaths::with_base(bp)
++    } else { p };
+     p.create_dirs();
+ 
+     // v5.3.1: every crash is visible — log file + native message box.
+@@ -130,6 +138,16 @@ fn main() {
+             if args.iter().any(|a| a == "--rust-engine") { c.cfg.java_client = false; }
+             c.save_cfg();
+         }
++        // v5.3.10 fix: headless runs need the skin service too — the engine's
++        // discovery env (HORIZON_API_DISCOVERY) used to be skipped whenever
++        // skinsrv_port was 0, silently breaking every headless skin.
++        if let Some(srv) = skinsrv::start_probe(core.clone()) {
++            let port = srv.port;
++            if let Ok(mut c) = core.lock() {
++                c.skinsrv_port = port;
++                c.refresh_skin();
++            }
++        }
+         if !name.is_empty() && !args.iter().any(|a| a == "--no-login") {
+             // login by nickname (ely.by if found, offline otherwise) and save the session
+             core::job_login(&core, &net, name.clone(), String::new(), false);
+@@ -139,8 +157,35 @@ fn main() {
+         std::process::exit(if failed { 1 } else { 0 });
+     }
+ 
++    // v5.3.10 (H1 rig): skinsrv + session WITHOUT the GUI and without
++    // launching the engine. Used by the two-instance skin rig (one launcher
++    // copy per --base) and handy as a local skinsrv daemon:
++    //   launcher21 --skinsrv-only --base DIR --name Nick
++    if args.iter().any(|a| a == "--skinsrv-only") {
++        if let Some(srv) = skinsrv::start_probe(core.clone()) {
++            let port = srv.port;
++            if let Ok(mut c) = core.lock() {
++                c.skinsrv_port = port;
++                c.refresh_skin();
++            }
++        }
++        let name = arg_value(&args, "--name").unwrap_or_default();
++        if !name.is_empty() {
++            core::job_login(&core, &net, name.clone(), String::new(), false);
++        }
++        let (sport, tport) = { let c = core.lock().unwrap(); (c.skinsrv_port, c.texture_port) };
++        println!("skinsrv-only: session 127.0.0.1:{} , textures 127.0.0.1:{}", sport, tport);
++        use std::io::Write as _;
++        let _ = std::io::stdout().flush();
++        loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
++    }
++
+     // local skin/discovery service (skins of all players come from ely.by)
+-    if let Some(srv) = skinsrv::start(core.clone()) {
++    // v5.3.10: start_probe also decides the fixed texture port (H1): when
++    // 26230 is held by a sibling launcher21 skinsrv, texture urls + the
++    // engine's templates stay on 26230 so friend skins resolve through the
++    // local cache for EVERY launcher copy (gate #2 fix).
++    if let Some(srv) = skinsrv::start_probe(core.clone()) {
+         let port = srv.port;
+         if let Ok(mut c) = core.lock() {
+             c.skinsrv_port = port;
