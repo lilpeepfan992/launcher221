@@ -128,7 +128,6 @@ index 81c9c4c..d2f4eeb 100644
  fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
      let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
      let skin_url = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
-     let variant = match tex.pointer("/textures/SKIN/metadata/model").and_then(|v| v.as_str()) {
 @@ -585,7 +615,7 @@ fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
      serde_json::to_vec(&serde_json::json!({
          "id": uuid.replace('-', "").to_lowercase(),
