@@ -1,225 +1,75 @@
-launcher21 v5.3.8 — the friend's skin ACTUALLY renders; catalog never hangs; details page scroll fixed
-=========================================================================================
+launcher21 v5.3.11 — PLAY WITH FRIENDS: tunnel multiplayer without port forwarding
+===================================================================================
 
-WHAT'S NEW IN 5.3.8 (SKIN IDENTITY UNIFICATION; WATCHDOG; ONE-SCROLL DETAILS)
+WHAT'S NEW IN 5.3.11 (MULTIPLAYER / NETPLAY)
 ---------------------------
-1. FRIEND'S SKIN, part 4 — THE ACTUAL ROOT CAUSE FOUND AND FIXED. The skinsrv
-   log already proved the guest profile AND the png reach the engine (the /t/
-   fetch, png=1503, 64x64) — yet the model stayed default. Engine forensics +
-   the v5.3.6 ground truth explain why: the host's lan world assigns EVERY
-   player the OFFLINE uuid of their name (offline_uuid(name)) as the in-game
-   identity, but /session/hasJoined answered with the ELY account uuid. The
-   join/tab-list profile therefore disagreed with the in-game entity: the
-   downloaded texture was bound to an identity nobody rendered. hasJoined now
-   answers with the IN-GAME identity (offline uuid of the joining name) while
-   keeping the REAL ely.by skin/model — the payload profileId, the cached
-   profile copies and getProfileById answers all carry the identity they are
-   asked for, end to end. Diagnostics upgraded: the log line is now
-   "INFO has-joined name=... uuid=<in-game> ely=<ely account>".
-2. CATALOG "LOADING FOREVER" FIXED. ureq's timeout does not cover DNS
-   resolution — a stuck resolver (a common cause of a tab sitting on Loading
-   for minutes) now gets a HARD 20 s watchdog: the request is abandoned with
-   a clear error instead of hanging, every catalog fetch (Modrinth,
-   CurseForge, playhorizon.dev, detail pages, version lists) is covered. The
-   spinner shows the elapsed seconds. Also fixed an infinite-scroll edge
-   case: a page with zero NEW items (all duplicates) used to re-fire
-   LoadMore forever; the raw position now always advances.
-3. DETAILS PAGE SCROLL FIXED. The project page stacked TWO inner scroll
-   areas (description + versions) and a self-scrolling text box; the same
-   wheel tick moved all of them at once ("если двигаю колесико — двигается
-   всё"). The page now scrolls as ONE surface, like the Modrinth site:
-   header, gallery, description and versions all together.
-4. 60 tests green: the identity tests re-aimed at the in-game uuid
-   (hasJoined + getProfileById + payload profileId), both cached copies
-   checked (ely copy keeps the ely id, offline copy carries the offline id).
+1. THE "Connection Lost" PROBLEM IS SOLVED. Press Esc → "Open to LAN" in game:
+   the launcher detects the game's listening port automatically, builds the
+   invite and shows it in the new "Play with friends" panel (Play page) and in
+   the log. Friends join with Multiplayer → Direct Connection — no mods, no
+   router setup on their side. Same Wi-Fi: the LAN address. Internet friends:
+   a horizon-relay tunnel address (nothing to forward) or your public IP.
+2. HORIZON-RELAY TUNNEL ACTUALLY WORKS NOW. The previous build had a protocol
+   mismatch: the client sent a bare "DATA" while the relay expected
+   "DATA <room token>" and answered "ERR no room" — no guest ever made it
+   through. Fixed; the whole chain (HOST/OK/OPEN/DATA token/READY/TCP splice)
+   is verified by an end-to-end rig: relay + launcher host + two guests, both
+   guests reached the host world, control channel stayed alive 45 s.
+3. NAT KEEPALIVE. The host pings the relay every 20 s (PING → PONG) so the
+   room never dies mid-game even when friends join later.
+4. NEW "PLAY WITH FRIENDS" PANEL (Play page):
+   - checkbox "Detect Open to LAN and show invites";
+   - relay server field (host:port) + Save — stored in config.json;
+   - "Rebuild invite" button (when the relay was down at the moment of
+     opening the world to LAN);
+   - "Invite: host:port" line with a one-click Copy button.
+5. horizon-relay 0.4.0 (self-hosted relay, one binary, zero dependencies):
+   single-port --ports accepted, 16-guest queue cap, empty-token DATA
+   rejected, informative room logs. Run on any VPS:
+   horizon-relay --listen 3567 --ports 20000-21000 --public vps.example.com
+   then put "vps.example.com:3567" into the relay field in the launcher.
+   The invite.json is also written to <game>/horizonlink/ — HorizonCore 26.x
+   posts the invite link into the Minecraft chat itself.
 
-WHAT'S NEW IN 5.3.6 (UNIQUE GUEST IDENTITIES — "You logged in from another
-location" GONE; SKINS VISIBLE TO OTHERS)
+WHAT'S NEW IN 5.3.10 (SKIN TEMPLATE/PORT GATE, FIX-B)
 ---------------------------
-1. FIXED: "Connection Lost — You logged in from another location" when the
-   third player joins. Root cause (engine disassembly): the launcher's old
-   patch A zeroed auth::has_joined, so the host's world treated EVERY guest
-   as the same all-zero-uuid player — the second guest's join disconnected
-   the first one (duplicate_login). The new patch A2 RESTORES the original
-   has_joined code; the engine's real verification flow now runs against
-   the local session service, which answers a REAL profile with a unique
-   offline uuid per joining name. No duplicates — up to 100 players (the
-   U1 admit cap) work as asked. Old installs are repaired IN PLACE at the
-   next launch (no 173 MB re-download).
-2. FIXED: other players saw your skin as DEFAULT. Two causes, both fixed:
-   (a) the zeroed has_joined profiles carried no textures at all;
-   (b) the host's world identifies players by their offline uuid, and
-   ely.by knows nothing about offline uuids — getProfileById 404ed. Now
-   /session/hasJoined answers the REAL profile (own session / ely.by with
-   the SKIN url rewritten to the local proxy), and every cached profile is
-   also recorded under the player's offline in-game uuid.
-3. horizon-server now also gets the 32 MB join-payload frame cap (patch F)
-   at install time — big worlds no longer kill later joins on the dedicated
-   server with "End of stream".
-4. 52 tests green (was 41); the patch chain re-verified against the real
-   vanilla nightly fixtures (linux + windows gold hash match).
+1. ONE PLAYER SEES ALL SKINS, OTHERS DON'T — GATE #2 FIXED. The engine
+   validates every profile-textures URL against a template baked into the
+   binary (port included). Host and joiner now run the SAME template port
+   (26230) via engine_patch::patch_port() — no byte-patching of stripped
+   binaries, works on Linux and Windows alike. Skins are consistent for
+   everyone in the world.
+2. FIXED PORT POLICY. The first skinsrv on the machine owns 26230 and stays
+   alive while any local copy plays; sibling launchers claim it automatically
+   within ~5 s; cache broadcast keeps skins of all instances in sync.
+3. Engine chain unchanged (CHAIN_ID 5.3.10-h1): only the launcher binary
+   updates, the engine is NOT re-downloaded.
 
-WHAT WAS NEW IN 5.3.5 (SKINS ACTUALLY RENDER — the root cause found)
+WHAT'S NEW IN 5.3.9 (SKIN SIGNATURE GATE, FIX-A)
 ---------------------------
-1. FIXED: the skin was ALWAYS default in game — since the first version.
-   Root cause (engine disassembly + a live engine run against the local
-   skin service): the engine takes the OWN skin from the profile's NEW
-   minecraftservices shape (top-level "skins": [{state, url, variant}]
-   + "capes") — the classic base64 textures property was never decoded
-   for it. And the url in skins[0] must LITERALLY start with the engine's
-   patched texture template "http://127.0.0.1:<port>/t/" + 15 'z' padding
-   (40 bytes) — the engine bcmp-validates it against the template, and a
-   url without the padding was silently skipped before any download.
-   The profiles now carry skins[]/capes[] with template-prefixed local
-   urls; the engine fetches /t/zzz…<key> and the service strips the 'z's
-   and serves the png (verified live: GET /t/zzz… 200 OK png=446).
-2. skinsrv.log now shows TEXTURE fetches (deduplicated, every non-200) and
-   a "own-skin src=..." state line per own-profile answer — the previously
-   invisible failing step is visible at last.
-3. Self-healing texture cache: every cached skin remembers its origin url;
-   a wiped png is re-downloaded instead of 404ing into the default skin.
+1. GATE #1 FIXED: the engine drops Minecraft profile property signatures whose
+   structure differs from the vanilla one. The skinsrv now mirrors the exact
+   binary layout (PROPERTY_SIGNATURE / textures_property), so signatures
+   validate and skins render for every player in the world.
+2. Foreign-process fallback: when 26230 is held by a non-launcher process,
+   each instance falls back to its own port with repointed templates.
 
-WHAT WAS NEW IN 5.3.4 (skin pipeline diagnostics — no more blind spots)
+SETUP IN 30 SECONDS (HOST A GAME FOR FRIENDS)
 ---------------------------
-1. skinsrv.log finally shows TEXTURE fetches. Texture requests (/t/,
-   /texture/) were excluded from the log since v5.1.9 ("dozens per second
-   would flood it") — which hid exactly the step that makes a skin default:
-   the service answered every profile request 200 OK, but nobody could see
-   whether the engine ever received the png. Texture lines are deduplicated
-   (first fetch per file, every 50th repeat, and EVERY non-200 answer) and
-   carry the png size and the source of the bytes:
-   cache / mojang / own / selfheal / fallback.
-2. Every own-profile answer writes a skin state line into skinsrv.log:
-   "INFO own-skin src=... skin=yes model=slim key=...". src tells where the
-   skin came from (local-override / ely-profile / skinsystem / none). If
-   your skin is default in game — send this log, it now points at the exact
-   stage that failed.
-3. Self-healing texture cache: each cached skin remembers its origin url.
-   If the cached png is missing but the record survives, it is re-downloaded
-   automatically instead of a 404 (which used to leave the default skin
-   until the next profile rebuild).
+1. (Internet play, recommended) Rent any cheap VPS, run there:
+      ./horizon-relay --listen 3567 --ports 20000-21000 --public <VPS-IP>
+   and open ports 3567 + 20000-21000 in its firewall.
+2. In the launcher: Play → "Play with friends" → relay field:
+      <VPS-IP>:3567 → Save relay.
+3. Start the game, Esc → "Open to LAN".
+4. Send the Invite (Copy button) to your friends.
+5. Friends: Multiplayer → Direct Connection → paste → Join.
+   Same Wi-Fi friends can just use the LAN address from the log — no VPS.
 
-WHAT WAS NEW IN 5.3.3 (hardened local endpoints, clean service log)
+FILES IN THIS PACKAGE
 ---------------------------
-1. data/logs/skinsrv.log no longer shows "corrupted" request paths. The
-   game engine pads some endpoint paths with junk — a real line from a
-   user log was GET /minecraft/profileaaaaaaaaaaa ... 200 OK. That request
-   was answered correctly all along (the engine appends the junk, the
-   service matches the real endpoint by prefix); only the LOG looked
-   broken. It now writes the canonical path.
-2. Every volatile endpoint of the local skin/auth service (certificates,
-   public keys, player attributes, session join, friends, blocklist, ...)
-   now matches requests by prefix, the same way /minecraft/profile always
-   did. If a future engine build pads one of THOSE paths, it still gets
-   the correct key material instead of a discovery document it cannot
-   parse (this failure class once crashed the engine with "Failed to
-   retrieve profile key pair").
-3. Player lookup by UUID is padding-safe too: the real id is always the
-   first 32 hex characters — junk appended by the engine is ignored
-   instead of being forwarded to ely.by (which returned nothing and made
-   the profile fall back to the stale cache).
-
-NOTE on the engine log line "Ignoring chat session from <name> due to
-missing Services public key": this is the ENGINE skipping chat signature
-verification for offline / ely.by sessions. The verification key is
-fetched by the engine only when a LAN server is published; chat itself
-works, nothing is broken, and the line cannot be removed from the
-launcher side. It is informational.
-
-WHAT WAS NEW IN 5.3.2 (skins)
----------------------------
-1. Skins now update LIVE. Previously a skin (yours or a friend's from
-   ely.by) was cached once and served forever — changing the skin on the
-   ely.by website did nothing until you wiped data/skins/cache by hand.
-   Now cached textures refresh after 6 hours (best-effort: if ely.by is
-   unreachable, the last copy keeps working, so offline play is unaffected),
-   and the launcher preview re-fetches your own skin every 10 minutes.
-2. Slim (Alex) arms for local skins. The engine takes the arms model from
-   the profile metadata, never from the png — a slim-format png applied as a
-   custom skin used to render Steve arms. The launcher now auto-detects the
-   model from the skin pixels (64x64 and HD 128x128 layouts supported, old
-   64x32 skins are standard) and the Skin panel has a Model selector
-   (Auto / Standard (Steve) / Slim (Alex)) for the rare exotic layouts.
-3. The Skin panel shows the WHOLE active texture (pixel-perfect preview)
-   and a line saying what is actually active right now: your custom file,
-   or the ely.by skin of your nickname, with its resolution.
-4. "Browse..." button in the Skin panel: pick your skin png from a file
-   dialog instead of typing the path. Broken/odd files are reported in the
-   self-test (launcher > Diagnostics) instead of failing silently.
-
-WHAT WAS NEW IN 5.3.1
--------------------
-1. FIXED "Connection Lost: End of stream" when a friend joins your LAN /
-   invite-code world. The Horizon engine's chat-signing key (RSA-4096, its
-   DER encoding is 550 bytes) is larger than the 512-element limit the
-   receiving side still enforced, so every join was rejected with
-   "Invalid packet 10: 550 elements is more than allowed 512" and the guest
-   was kicked. The launcher now raises that cap to 4096 inside the engine
-   (client + dedicated server binaries, both the fresh install and your
-   already-installed engine — the fix is applied in place on the next Play,
-   no re-download).
-2. The launcher no longer fails silently. If the window cannot open (or the
-   process crashes before it), you now get a native error message box and a
-   log line in data/logs/launcher-gui.log — the "I double-click and nothing
-   happens" case is now always diagnosable.
-3. Engine patch chain upgrades are automatic and local: an engine installed
-   by an older launcher is re-patched in place (only the missing fix), so
-   engine fixes arrive without a 300 MB re-download.
-
-WHAT WAS NEW IN 5.3.0 (unchanged since)
-------------------------------------------
-1. ALL VERSIONS NOW LAUNCH. v5.2.1 failed on every pre-1.17 version with
-   "Missing class in the classpath". Three real causes, all fixed:
-   - Old versions (1.7.10 ... 1.16.4) declare Java 8 in their manifest.
-     The launcher now downloads the OFFICIAL Mojang Java runtime for every
-     version automatically (Java 8 / 17 / 21 / 25 — nothing for you to
-     configure). Old Minecraft physically cannot run on Java 25.
-   - Old versions have no "arguments" block in their JSON: the launcher
-     builds the full classpath (-cp), java.library.path and the legacy
-     minecraftArguments template (auth_session, game_assets, userProperties)
-     itself now.
-   - Legacy assets (pre-1.6 "virtual" layout) are linked automatically.
-2. Modpacks (Modrinth .mrpack): install any Fabric/vanilla pack into its own
-   ISOLATED INSTANCE (own mods, resource packs, shaders, saves) with one
-   click; create and export your own .mrpack from the current instance.
-   Multiplayer tab > Modpacks. Forge/NeoForge packs are not supported yet.
-3. Play with friends:
-   - Internet: invite codes through the bundled horizon-relay server
-     (self-hostable, one command on any VPS; see horizon-relay-README.txt).
-     Host a session, share the code, your friend joins — the game connects
-     automatically (no port forwarding).
-   - Same Wi-Fi: UPnP port opening + local IP invite, direct connection.
-4. Friends: friends list, online presence and chat through the same relay
-   (Friends tab). Voice calls are planned for v5.4.
-5. HorizonCore: the performance mod auto-installs for Minecraft 26.x
-   (Fabric). Other versions get tuned JVM flags per Java version instead.
-6. Crash diagnosis is honest: the reason is named (old Java, libraries,
-   natives, memory, graphics) with the path to the crash report.
-
-MULTIPLAYER SETUP (internet play)
----------------------------------
-1. On any machine with a public IP (VPS, spare PC with port forwarding):
-      horizon-relay.exe 25589        (Windows)
-      ./horizon-relay 25589          (Linux)
-2. Launcher > Multiplayer > Relay server:  yourhost:25589  > Save.
-3. One of you presses "Host a session" (with the world open to LAN in game)
-   and shares the code; friends enter the code > "Join friend" > PLAY.
-The friends chat uses the same server.
-
-LAUNCH
-------
-- Unpack anywhere, run launcher21.exe.
-- First PLAY downloads: version JSON, client, libraries, assets and the
-  matching official Java runtime (Java 8 for old versions, 17/21/25 for new).
-- Login: ely.by nickname (free) or offline nickname — unchanged from 5.2.1.
-- Everything lands in data/ next to the exe; instances in data/instances/.
-
-KNOWN LIMITATIONS (honest)
---------------------------
-- Forge / NeoForge modpacks: not yet (planned v5.4).
-- Voice calls: planned v5.4.
-- Very old versions (alpha/beta, older than 1.7.10) are not supported.
-
-Files in this archive: launcher21.exe (launcher), horizon-relay.exe
-(multiplayer relay server, for the VPS — not needed for LAN play),
-README.txt (this file).
+launcher21(.exe)      — the launcher (GUI, --headless, --selftest, --lan-rig)
+horizon-relay(.exe)   — the self-hosted relay server (run it on a VPS)
+README.txt            — this file
+Full Russian release notes: RELEASE_NOTES-v5.3.11.md in the repo
+(lilpeepfan992/launcher221), relay sources and docs in relay/.
