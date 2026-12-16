@@ -7,18 +7,6 @@ index 66cae63..aab79d0 100644
  *.tmp
  src/assets/
 +Cargo.lock
-diff --git a/Cargo.toml b/Cargo.toml
-index cacd361..79d3af1 100644
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -1,6 +1,6 @@
- [package]
- name = "launcher21"
--version = "5.3.9"
-+version = "5.3.10"
- edition = "2021"
- description = "launcher21 - Rust game launcher (Minecraft 26.3 / Horizon engine), Linux + Windows, zero dependencies"
- [profile.release]
 diff --git a/src/engine.rs b/src/engine.rs
 index 5ad07ec..a1d23f0 100644
 --- a/src/engine.rs
