@@ -1,0 +1,358 @@
+diff --git a/relay/Cargo.toml b/relay/Cargo.toml
+index 1f4f110..e13e1c1 100644
+--- a/relay/Cargo.toml
++++ b/relay/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "horizon-relay"
+-version = "0.3.0"
++version = "0.4.0"
+ edition = "2021"
+ description = "horizon-relay — self-hosted invite relay for launcher21 multiplayer (tunnel + room ports)"
+ 
+diff --git a/relay/src/main.rs b/relay/src/main.rs
+index ce60bdd..d367a05 100644
+--- a/relay/src/main.rs
++++ b/relay/src/main.rs
+@@ -21,6 +21,7 @@ use std::thread;
+ use std::time::Duration;
+ 
+ struct Room {
++    #[allow(dead_code)]
+     open_tx: Sender<()>,
+     guests: Arc<Mutex<VecDeque<TcpStream>>>,
+     alive: Arc<AtomicBool>,
+@@ -34,10 +35,12 @@ fn main() {
+     let listen_port: u16 = arg("--listen").and_then(|v| v.parse().ok()).unwrap_or(3567);
+     let public: Option<String> = arg("--public");
+     let ports = arg("--ports").unwrap_or_else(|| "20000-21000".into());
+-    let (lo, hi) = match ports.split_once('-') {
++    // v5.4.0: одиночный порт тоже допустим: --ports 26100
++    let (mut lo, mut hi) = match ports.split_once('-') {
+         Some((a, b)) => (a.parse().unwrap_or(20000u16), b.parse().unwrap_or(21000u16)),
+-        None => (20000, 21000),
++        None => { let p: u16 = ports.parse().unwrap_or(20000); (p, p) }
+     };
++    if lo > hi { std::mem::swap(&mut lo, &mut hi); }
+     let rooms: Arc<Mutex<HashMap<String, Room>>> = Arc::new(Mutex::new(HashMap::new()));
+     let used: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(vec![]));
+ 
+@@ -45,7 +48,7 @@ fn main() {
+         Ok(l) => l,
+         Err(e) => { eprintln!("cannot bind :{} — {}", listen_port, e); std::process::exit(1); }
+     };
+-    println!("horizon-relay 0.3.0: control :{}, guest ports {}-{}, public {:?}",
++    println!("horizon-relay 0.4.0: control :{}, guest ports {}-{}, public {:?}",
+         listen_port, lo, hi, public);
+     for stream in listener.incoming() {
+         let Ok(s) = stream else { continue };
+@@ -101,6 +104,7 @@ fn handle_conn(stream: TcpStream, rooms: Arc<Mutex<HashMap<String, Room>>>,
+                 }
+             });
+             // accept-поток публичного порта: каждый гость в очередь + OPEN
++            // (v5.4.0: очередь ограничена 16 гостями, лишние закрываются)
+             let alive2 = alive.clone();
+             let tx2 = tx.clone();
+             thread::spawn(move || {
+@@ -108,26 +112,33 @@ fn handle_conn(stream: TcpStream, rooms: Arc<Mutex<HashMap<String, Room>>>,
+                 while alive2.load(Ordering::Relaxed) {
+                     match l.accept() {
+                         Ok((s, _)) => {
+-                            guests.lock().unwrap().push_back(s);
+-                            if tx2.send(()).is_err() { break; }
++                            let mut maybe = Some(s);
++                            let push = {
++                                let mut q = guests.lock().unwrap();
++                                if q.len() >= 16 { false } else { q.push_back(maybe.take().unwrap()); true }
++                            };
++                            if push { if tx2.send(()).is_err() { break; } }
++                            else { drop(maybe); }
+                         }
+                         Err(_) => thread::sleep(Duration::from_millis(120)),
+                     }
+                 }
+             });
+-            // чтение управляющего канала: PING/EOF
++            // чтение управляющего канала: PING/EOF (v5.4.0: считаем PONG в лог комнаты)
++            let mut pongs = 0u64;
+             loop {
+                 line.clear();
+                 match rd.read_line(&mut line) { Ok(0) | Err(_) => break, Ok(_) => {} }
+-                if line.trim() == "PING" { let _ = writeln!(w, "PONG"); }
++                if line.trim() == "PING" { let _ = writeln!(w, "PONG"); pongs += 1; }
+             }
+             alive.store(false, Ordering::Relaxed);
+             rooms.lock().unwrap().remove(&token);
+             used.lock().unwrap().retain(|&p| p != port);
+-            println!("room {} closed", &token[..token.len().min(8)]);
++            println!("room {} closed (pongs {})", &token[..token.len().min(8)], pongs);
+         }
+         Some("DATA") => {
+             let token = parts.get(1).copied().unwrap_or("").to_string();
++            if token.is_empty() { let _ = writeln!(w, "ERR empty token"); return; }
+             let room = rooms.lock().unwrap().get(&token)
+                 .map(|r| (r.guests.clone(), r.alive.clone()));
+             let Some((guests, alive)) = room else {
+diff --git a/src/core.rs b/src/core.rs
+index 0574822..c376165 100644
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
+ pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
+ pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
+ pub const LAUNCHER_NAME: &str = "launcher21";
+-pub const LAUNCHER_VERSION: &str = "5.3.10";
++pub const LAUNCHER_VERSION: &str = "5.3.11";
+ 
+ /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
+ pub fn selected_version(core: &SharedCore) -> String {
+@@ -148,6 +148,10 @@ pub struct Core {
+     pub skin_for: String,
+     // v5.3.2: the WHOLE active skin decoded for the launcher preview
+     pub skin_full_rgba: Option<(Vec<u8>, usize, usize)>,
++    // v5.3.11 netplay: last "Play with friends" invite (host:port) for the UI panel
++    pub last_invite: String,
++    /// v5.3.11: last LAN port the game opened (0 = none) — for "Rebuild invite"
++    pub last_lan_port: u16,
+     // icon pixels fetched by ui_icons
+     pub icon_pixels: HashMap<String, (Vec<u8>, [usize; 2])>,
+     pub icon_failed: HashSet<String>,
+@@ -225,6 +229,8 @@ impl Core {
+             local_skin,
+             skinsrv_port: 0,
+             texture_port: 0,
++            last_invite: String::new(),
++            last_lan_port: 0,
+             skin_rgba: None, skin_for: String::new(), skin_full_rgba: None,
+             icon_pixels: HashMap::new(), icon_failed: HashSet::new(),
+             detail: None, detail_cache: HashMap::new(),
+diff --git a/src/main.rs b/src/main.rs
+index 7388d04..a1651e6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -83,7 +83,7 @@ fn load_window_icon() -> Option<egui::IconData> {
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().collect();
+-    let is_cli = args.iter().any(|a| a == "--selftest" || a == "--headless");
++    let is_cli = args.iter().any(|a| a == "--selftest" || a == "--headless" || a == "--lan-rig");
+     let echo_stdout = is_cli || args.iter().any(|a| a == "--echo");
+ 
+     let p = paths::AppPaths::init();
+@@ -121,6 +121,26 @@ fn main() {
+         if let Ok(mut c) = core.lock() { c.cfg.relay_addr = v.trim().to_string(); c.save_cfg(); }
+     }
+ 
++    // v5.3.11 netplay rig: поднять туннель horizon-relay до локального TCP-порта
++    // (реального или фейкового MC-сервера) и держать сессию 45 c — так проверяется
++    // вся цепочка HOST/OK/OPEN/DATA <token>/READY без запуска игры.
++    if let Some(mp) = arg_value(&args, "--lan-rig") {
++        let mp: u16 = mp.trim().parse().unwrap_or(25565);
++        let ra = core.lock().map(|c| c.cfg.relay_addr.trim().to_string()).unwrap_or_default();
++        core::say(&core, &format!("[RIG] lan-rig: relay='{}' mc_port={}", ra, mp));
++        if ra.is_empty() {
++            core::say(&core, "[RIG] relay-адрес не задан: перезапустите с --relay host:port");
++            std::process::exit(2);
++        }
++        let ep = netplay::rig_host(&core, &ra, mp);
++        match &ep {
++            Some(e) => core::say(&core, &format!("[RIG] tunnel endpoint: {} (гости подключаются сюда)", e)),
++            None => core::say(&core, "[RIG] туннель НЕ поднялся — проверьте доступность релея"),
++        }
++        std::thread::sleep(std::time::Duration::from_secs(45));
++        std::process::exit(if ep.is_some() { 0 } else { 3 });
++    }
++
+     if let Some(i) = args.iter().position(|a| a == "--selftest") {
+         let _ = i;
+         let full = args.iter().any(|a| a == "--full");
+diff --git a/src/netplay.rs b/src/netplay.rs
+index d4ef49d..cb3b77a 100644
+--- a/src/netplay.rs
++++ b/src/netplay.rs
+@@ -135,6 +135,8 @@ fn handle_lan_port(core: &SharedCore, port: u16, game_dir: &PathBuf, version: &s
+         best = format!("127.0.0.1:{}", port);
+         note = "публичный IP не определён: друзья в той же сети могут подключиться по LAN-адресу".into();
+     }
++    // v5.3.11: последний инвайт показываем в панели «Play with friends» UI
++    if let Ok(mut c) = core.lock() { c.last_invite = best.clone(); c.last_lan_port = port; }
+     let inv = serde_json::json!({
+         "version": version,
+         "port": port,
+@@ -205,15 +207,35 @@ fn relay_host(core: &SharedCore, relay_addr: &str, mc_port: u16) -> Option<String>
+         let ctrl = rd.get_ref().try_clone().ok()?;
+         let rh = host.clone();
+         let rp = cport;
+-        std::thread::spawn(move || relay_bridge(ctrl, rh, rp, mc_port));
++        // v5.3.11: PING-keepalive каждые 20 c — NAT не рвёт управляющий канал,
++        // релей отвечает PONG и не считает сессию мёртвой.
++        if let Ok(pingw) = rd.get_ref().try_clone() {
++            std::thread::spawn(move || {
++                let mut pw = pingw;
++                loop {
++                    std::thread::sleep(Duration::from_secs(20));
++                    if writeln!(pw, "PING").is_err() { return; }
++                }
++            });
++        }
++        let tok2 = token.clone();
++        std::thread::spawn(move || relay_bridge(ctrl, rh, rp, mc_port, tok2));
+         say(core, &format!("[LAN] Туннель через {} поднят (токен {})", relay_addr, token));
+         return Some(endpoint);
+     }
+     None
+ }
+ 
++/// v5.3.11 rig: поднять туннель вручную (без запущенной игры) — для тестов
++/// и для кнопки «Rebuild invite» в UI. Возвращает публичный endpoint релея.
++pub fn rig_host(core: &SharedCore, relay_addr: &str, mc_port: u16) -> Option<String> {
++    relay_host(core, relay_addr, mc_port)
++}
++
+ /// Мост: читаем OPEN от релея, поднимаем DATA-соединение и пипим его к MC-порту.
+-fn relay_bridge(ctrl: TcpStream, rh: String, rp: u16, mc_port: u16) {
++/// v5.3.11 FIX: DATA теперь несёт токен комнаты — релей сращивает гостя
++/// именно с нашей сессией (раньше голый "DATA" всегда ловил ERR no room).
++fn relay_bridge(ctrl: TcpStream, rh: String, rp: u16, mc_port: u16, token: String) {
+     let mut rd = BufReader::new(ctrl);
+     loop {
+         let mut line = String::new();
+@@ -224,7 +246,7 @@ fn relay_bridge(ctrl: TcpStream, rh: String, rp: u16, mc_port: u16) {
+         if line.trim().starts_with("OPEN") {
+             let Ok(ds) = TcpStream::connect((rh.as_str(), rp)) else { return };
+             let mut dw = ds.try_clone().ok().unwrap();
+-            if writeln!(dw, "DATA").is_err() { return; }
++            if writeln!(dw, "DATA {}", token).is_err() { return; }
+             let mut dr = BufReader::new(ds.try_clone().ok().unwrap());
+             let mut ok_line = String::new();
+             if dr.read_line(&mut ok_line).is_err() { return; }
+diff --git a/src/ui.rs b/src/ui.rs
+index d0453cc..3dbce76 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -62,6 +62,9 @@ pub struct Snap {
+     pub login_busy: bool,
+     pub engine_files_ok: bool,
+     pub local_skin: bool,
++    // v5.3.11 netplay
++    pub last_invite: String,
++    pub last_lan_port: u16,
+     pub detail: Option<(CatalogKind, CatalogItem, crate::core::DetailState)>, // v5.3.7
+ }
+ 
+@@ -81,6 +84,8 @@ pub fn snapshot(core: &SharedCore) -> Snap {
+         login_busy: c.login_busy,
+         engine_files_ok: c.paths.client_bin.is_file() && c.paths.prepare_bin.is_file(),
+         local_skin: c.local_skin.is_file(),
++        last_invite: c.last_invite.clone(),
++        last_lan_port: c.last_lan_port,
+         detail: c.detail.clone(),
+     }
+ }
+@@ -115,6 +120,10 @@ enum Action {
+     ClearSkin,
+     SkinCheck,
+     SetSkinModel(String), // v5.3.2: "" = auto-detect from the png, "standard", "slim"
++    // v5.3.11: play with friends (LAN invite + horizon-relay tunnel)
++    SetRelayAddr(String),
++    SetLanInvite(bool),
++    NetplayInvite,
+     Reinstall,
+     Probe,
+     Dice(CatalogKind),      // 🎲 dice — random item from the section (v5.1.8)
+@@ -191,6 +200,8 @@ pub struct App {
+     pub skin_url_field: String,
+     pub skin_path_field: String,
+     pub skin_nick_field: String,
++    // v5.3.11: play-with-friends panel state
++    pub relay_field: String,
+     // content tabs: catalog mode (false = manual file install, the default)
+     pub cat_mode: [bool; 4],
+     pub local_path: [String; 4],
+@@ -281,6 +292,7 @@ impl App {
+         App { core, net, echo, page: start_page, centered: false, center_tries: 0, tex,
+             auth_login: String::new(), auth_password: String::new(),
+             skin_url_field: String::new(), skin_path_field: String::new(), skin_nick_field: String::new(),
++            relay_field: String::new(),
+             cat_mode: [false; 4], local_path: [String::new(), String::new(), String::new(), String::new()],
+             picker: None, detail_open: None }
+     }
+@@ -574,6 +586,38 @@ impl App {
+                     c.say(&msg);
+                 }
+             }
++            // v5.3.11: play with friends
++            Action::SetRelayAddr(v) => {
++                if let Ok(mut c) = self.core.lock() {
++                    c.cfg.relay_addr = v.clone(); c.save_cfg();
++                    let msg = if v.is_empty() { "Relay server cleared — internet invites will use direct IP (port forwarding may be needed)".to_string() }
++                              else { format!("Relay server saved: {} — \"Open to LAN\" invites will use the tunnel", v) };
++                    c.say(&msg);
++                }
++            }
++            Action::SetLanInvite(on) => {
++                if let Ok(mut c) = self.core.lock() {
++                    c.cfg.lan_invite = on; c.save_cfg();
++                    let msg = if on { "\"Open to LAN\" detection enabled".to_string() }
++                              else { "\"Open to LAN\" detection disabled".to_string() };
++                    c.say(&msg);
++                }
++            }
++            Action::NetplayInvite => {
++                let core = self.core.clone();
++                std::thread::spawn(move || {
++                    let (ra, port) = { let c = core.lock().unwrap(); (c.cfg.relay_addr.trim().to_string(), c.last_lan_port) };
++                    if port == 0 {
++                        crate::core::say(&core, "[LAN] No LAN port yet — open the world to LAN first (Esc → Open to LAN)");
++                        return;
++                    }
++                    if ra.is_empty() {
++                        crate::core::say(&core, "[LAN] No relay server configured — fill the relay address field first");
++                        return;
++                    }
++                    crate::netplay::rig_host(&core, &ra, port);
++                });
++            }
+             Action::Dice(kind) => run_job(self.core.clone(), self.net.clone(), self.echo, Job::RandomPick(kind)),
+             Action::ClearDice(kind) => { if let Ok(mut c) = self.core.lock() { c.pages[kind.idx()].random_pick = None; } }
+             Action::OpenDetail { kind, item } => {
+@@ -838,6 +882,39 @@ impl App {
+             }
+         });
+         ui.label(RichText::new("Check skins: verifies the skin service, your profile, the engine patch and ely.by — results appear in the log below.").small().color(COL_TEXT_DIM));
++        // v5.3.11: play with friends (LAN invite + horizon-relay tunnel)
++        ui.add_space(6.0_f32);
++        ui.separator();
++        ui.label(RichText::new("Play with friends").strong());
++        ui.label(RichText::new("In game press Esc → \"Open to LAN\". The launcher detects the port and builds an invite automatically.").small().color(COL_TEXT_DIM));
++        let mut lan_v = s.cfg.lan_invite;
++        if ui.checkbox(&mut lan_v, "Detect \"Open to LAN\" and show invites").changed() {
++            actions.push(Action::SetLanInvite(lan_v));
++        }
++        ui.horizontal(|ui| {
++            let mut ra = self.relay_field.clone();
++            let r = ui.add(egui::TextEdit::singleline(&mut ra)
++                .id(egui::Id::new("relay_addr"))
++                .hint_text("your relay server (host:port), optional").desired_width(240.0_f32));
++            self.relay_field = ra;
++            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ui.button("Save relay").clicked() {
++                actions.push(Action::SetRelayAddr(self.relay_field.trim().to_string()));
++            }
++            if ui.add_enabled(s.last_lan_port > 0, egui::Button::new("Rebuild invite")).clicked() {
++                actions.push(Action::NetplayInvite);
++            }
++        });
++        if !s.last_invite.is_empty() {
++            ui.horizontal(|ui| {
++                ui.label(RichText::new(format!("Invite: {}", s.last_invite)).monospace().color(COL_ACCENT));
++                if ui.small_button("Copy").clicked() {
++                    ui.output_mut(|o| o.copied_text = s.last_invite.clone());
++                }
++            });
++            ui.label(RichText::new("Friends join via Multiplayer → Direct Connection (this address). With a relay tunnel no port forwarding is needed.").small().color(COL_TEXT_DIM));
++        } else {
++            ui.label(RichText::new("Same Wi-Fi friends: share the LAN address from the log after \"Open to LAN\". Internet friends need a horizon-relay server (see relay/README.md) — its address goes into the field above.").small().color(COL_TEXT_DIM));
++        }
+         // log
+         ui.add_space(6.0_f32);
+         ui.separator();
