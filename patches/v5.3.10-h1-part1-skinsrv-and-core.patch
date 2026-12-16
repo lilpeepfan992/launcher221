@@ -1,0 +1,563 @@
+diff --git a/src/core.rs b/src/core.rs
+index 08e2e94..0574822 100644
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
+ pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
+ pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
+ pub const LAUNCHER_NAME: &str = "launcher21";
+-pub const LAUNCHER_VERSION: &str = "5.3.7";
++pub const LAUNCHER_VERSION: &str = "5.3.10";
+ 
+ /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
+ pub fn selected_version(core: &SharedCore) -> String {
+@@ -129,7 +129,20 @@ pub struct Core {
+     pub login_busy: bool,
+     // local skin override (data/skins/selected.png) served by skinsrv
+     pub local_skin: std::path::PathBuf,
++    /// Port the skinsrv of THIS instance actually bound (26230 for the first
++    /// launcher copy, 26231+ when several copies run side by side).
+     pub skinsrv_port: u16,
++    /// v5.3.10 (gate #2 / H1): the port every TEXTURE url must carry so the
++    /// engine's template check passes. Fixed-port policy: the engine validates
++    /// an incoming texture url against the port baked into its own template
++    /// (bcmp over the first 39/40 bytes), so profile urls must name exactly
++    /// that port. Normal case: 26230 (the first skinsrv on the machine, always
++    /// alive while any of the local copies plays). Per-instance fallback: when
++    /// 26230 is provably not a launcher21 skinsrv (foreign holder / Windows
++    /// excluded range), each instance repoints its templates to its own port —
++    /// the pre-5.3.10 behavior. 0 = not decided yet (callers fall back to
++    /// skinsrv_port).
++    pub texture_port: u16,
+     // skin avatar rgba (head crop) for the UI
+     pub skin_rgba: Option<(Vec<u8>, usize, usize)>, // pixels, w, h
+     pub skin_for: String,
+@@ -211,6 +224,7 @@ impl Core {
+             session, login_status: String::new(), login_busy: false,
+             local_skin,
+             skinsrv_port: 0,
++            texture_port: 0,
+             skin_rgba: None, skin_for: String::new(), skin_full_rgba: None,
+             icon_pixels: HashMap::new(), icon_failed: HashSet::new(),
+             detail: None, detail_cache: HashMap::new(),
+diff --git a/src/skinsrv.rs b/src/skinsrv.rs
+index 81c9c4c..a23a4d3 100644
+--- a/src/skinsrv.rs
++++ b/src/skinsrv.rs
+@@ -14,7 +14,7 @@ use crate::core::SharedCore;
+ use serde_json::Value;
+ use std::collections::HashMap;
+ use std::io::{Read, Write};
+-use std::net::TcpListener;
++use std::net::{TcpListener, TcpStream};
+ use std::sync::OnceLock;
+ 
+ const PORTS: [u16; 8] = [26230, 26231, 26232, 26233, 26234, 26235, 26236, 26237];
+@@ -25,6 +25,50 @@ const PORTS: [u16; 8] = [26230, 26231, 26232, 26233, 26234, 26235, 26236, 26237]
+ /// rewrite_skin_urls / textures_value. 15 'z' for the 25-byte base.
+ pub(crate) const TEMPLATE_PAD: &str = "zzzzzzzzzzzzzzz";
+ 
++/// v5.3.10 (H1, gate #2): THE texture port. Every texture url the launcher
++/// writes into any profile/hasJoined answer, the discovery getTexture endpoint
++/// and the engine's binary template must name THIS port, because the engine
++/// validates an incoming url with bcmp(url, binary_template, 39..40) and then
++/// downloads binary_template + id. With urls and template both pinned to 26230
++/// the check passes by construction for EVERY client: a joiner accepts the
++/// host's property (whatever port the host's skinsrv binds for sessions) and
++/// fetches the png from the local skinsrv cache via 127.0.0.1:26230 — which is
++/// the first launcher copy's skinsrv on this machine (or this instance's own
++/// when no other copy runs). 26230 is the same constant as
++/// engine_patch::patch_port() — the first port skinsrv binds.
++pub(crate) fn texture_port() -> u16 { crate::engine_patch::patch_port() }
++
++/// The texture port this instance must write into urls: core.texture_port
++/// (decided by start_probe) with a fallback chain for early callers.
++fn texture_port_of(core: &SharedCore) -> u16 {
++    let c = core.lock().unwrap();
++    if c.texture_port != 0 { c.texture_port } else { c.skinsrv_port }
++}
++
++/// v5.3.9: the engine accepts the textures property of ANOTHER player only
++/// when the property carries a `signature` field. Ground truth (rig A/B on
++/// CHAIN_ID 5.3.6-a2): the same hasJoined answer with the signature field
++/// present renders the real skin; without it the render side silently drops
++/// the property and the entity falls back to the uuid-hashed default skin
++/// (the 1.19.3 default-skin families). The engine does NOT validate the
++/// blob's content — a PKCS#1 block-type-01 shaped placeholder passes, which
++/// is all we can ever provide: a real Mojang signature over an ely.by
++/// profile is impossible in principle. Own skins were never gated (they go
++/// through the separate own-profile/services path).
++pub(crate) const PROPERTY_SIGNATURE: &str = "AAH//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAwITAJBgUrDgMCGgUABBQQERITFBUWFxgZGhscHR4fICEiIw==";
++
++/// v5.3.9: the single constructor for every textures property the launcher
++/// serves. hasJoined, getProfileById/profile fetches and the own profile all
++/// build their classic-shape property through this helper so the engine's
++/// signature gate can never be hit by one half of the pipeline again.
++pub(crate) fn textures_property(value_b64: &str) -> serde_json::Value {
++    serde_json::json!({
++        "name": "textures",
++        "value": value_b64,
++        "signature": PROPERTY_SIGNATURE
++    })
++}
++
+ pub struct SkinSrv {
+     pub port: u16,
+     pub discovery_url: String,
+@@ -32,6 +76,8 @@ pub struct SkinSrv {
+ }
+ 
+ /// Start the service in a background thread. Returns port + URLs it serves.
++/// v5.3.10: also records core.texture_port = the bound port (the per-instance
++/// default; start_probe may then pin it to the fixed texture port).
+ pub fn start(core: SharedCore) -> Option<SkinSrv> {
+     let mut bound = None;
+     for p in PORTS {
+@@ -48,6 +94,106 @@ pub fn start(core: SharedCore) -> Option<SkinSrv> {
+     Some(SkinSrv { port, discovery_url, profile_url })
+ }
+ 
++/// v5.3.10 (H1, production entry): start + decide the texture port.
++/// When this instance did NOT get 26230 (another launcher copy or something
++/// else holds it), probe whether the holder at 26230 is a launcher21 skinsrv:
++///   - sibling found  -> fixed-port mode: core.texture_port = 26230 and a
++///     background thread keeps trying to claim 26230 as a SECOND listener, so
++///     when the sibling exits this instance takes texture serving over
++///     seamlessly (same handler, same cache dir).
++///   - no sibling    -> per-instance fallback: texture_port = own port and the
++///     launch repoints the engine's texture templates to it (pre-5.3.10
++///     behavior; skins work, the fixed-port joiner benefit does not apply).
++pub fn start_probe(core: SharedCore) -> Option<SkinSrv> {
++    let srv = start(core.clone())?;
++    {
++        let mut c = core.lock().unwrap();
++        c.texture_port = srv.port;
++    }
++    if srv.port == texture_port() { return Some(srv); }
++    if probe_texture_sibling(texture_port()) {
++        {
++            let mut c = core.lock().unwrap();
++            c.texture_port = texture_port();
++        }
++        spawn_claim_thread(core.clone());
++    }
++    let (own, tp) = { let c = core.lock().unwrap(); (c.skinsrv_port, c.texture_port) };
++    if let Ok(c) = core.lock() {
++        let line = format!("texture port: {} (session {})\n", tp, own);
++        let _ = std::fs::OpenOptions::new().create(true).append(true)
++            .open(c.paths.logs_dir.join("skinsrv.log"))
++            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
++    }
++    Some(srv)
++}
++
++/// Is there a launcher21 skinsrv listening on `port`? Only our /ping answers
++/// with the "l21" body — a foreign HTTP service on 26230 is NOT a sibling.
++fn probe_texture_sibling(port: u16) -> bool {
++    use std::io::{Read as _, Write as _};
++    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++    let Ok(mut s) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(900)) else { return false };
++    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(900)));
++    let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(900)));
++    let req = format!("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
++    if s.write_all(req.as_bytes()).is_err() { return false; }
++    let mut buf = Vec::new();
++    let _ = s.read_to_end(&mut buf);
++    // our handler answers "HTTP/1.1 200 OK ... l21" — accept any response that
++    // carries the marker (status line shape varies by HTTP version).
++    let head = String::from_utf8_lossy(&buf).to_string();
++    head.contains("l21")
++}
++
++/// Keep trying to bind the fixed texture port as a second listener. When the
++/// sibling that currently holds it exits, this instance takes over texture
++/// serving without any restart. Exits silently once bound.
++fn spawn_claim_thread(core: SharedCore) {
++    std::thread::spawn(move || {
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(5));
++            match TcpListener::bind(("127.0.0.1", texture_port())) {
++                Ok(l) => {
++                    serve(l, core);
++                    return;
++                }
++                Err(_) => continue,
++            }
++        }
++    });
++}
++
++/// v5.3.10 (H1): push a freshly cached texture to every sibling skinsrv on
++/// this machine. This is what makes the fixed texture port correct for
++/// several launcher copies: the 26230 owner answers EVERY local engine's
++/// texture fetches, so its cache must contain each png the moment any local
++/// instance caches it (e.g. instance 2's own skin at boot, before it ever
++/// joins instance 1's world). Loopback-only, fire-and-forget.
++fn broadcast_texture(core: &SharedCore, key: &str, data: &[u8], origin: &str) {
++    let own = { core.lock().unwrap().skinsrv_port };
++    for p in PORTS {
++        if p == own { continue; }
++        let _ = push_texture_to(p, key, data, origin);
++    }
++}
++
++fn push_texture_to(port: u16, key: &str, data: &[u8], origin: &str) -> std::io::Result<()> {
++    use std::io::{Read as _, Write as _};
++    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++    let mut s = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(800))?;
++    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(800)));
++    let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(800)));
++    let head = format!(
++        "POST /t-push/{}?o={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++        key, crate::util::url_encode(origin), data.len());
++    s.write_all(head.as_bytes())?;
++    s.write_all(data)?;
++    let mut buf = [0u8; 128];
++    let _ = s.read(&mut buf); // bounded ack wait; body irrelevant
++    Ok(())
++}
++
+ fn serve(listener: TcpListener, core: SharedCore) {
+     for stream in listener.incoming().flatten() {
+         let core = core.clone();
+@@ -99,7 +245,8 @@ fn serve(listener: TcpListener, core: SharedCore) {
+             // profile, certificates, session/join and profilesByName through
+             // this service; a malformed local answer here is exactly the kind
+             // of failure that used to look like an unexplained "End of stream".
+-            if !path_q.starts_with("/t/") && !path_q.starts_with("/texture/") {
++            if !path_q.starts_with("/t/") && !path_q.starts_with("/texture/")
++                && !path_q.starts_with("/t-push/") && path_q != "/ping" {
+                 if let Ok(c) = core.lock() {
+                     let line = format!("{} {} {} {}\n",
+                         std::time::SystemTime::now()
+@@ -402,6 +549,13 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
+     if let Some(name) = path.strip_prefix("/profileByName/") {
+         return profile_by_name_route(core, name.trim_matches('/').to_string());
+     }
++    if let Some(uuid) = path.strip_prefix("/t-push/") {
++        return texture_push(core, uuid, body, raw);
++    }
++    if path == "/ping" {
++        // v5.3.10: sibling-identity endpoint for the fixed-texture-port probe
++        return ("200 OK", "text/plain", b"l21".to_vec());
++    }
+     if path.starts_with("/texture/") || path.starts_with("/t/") {
+         return serve_texture(core, path);
+     }
+@@ -410,7 +564,33 @@ fn route(core: &SharedCore, path: &str, method: &str, body: &[u8], raw: &str) ->
+     }
+     // anything else (including /minecraft/client with any padding) => discovery
+     let me = snapshot_me(core);
+-    ("200 OK", "application/json", discovery_json(&me))
++    let tp = texture_port_of(core);
++    ("200 OK", "application/json", discovery_json(&me, tp))
++}
++
++/// v5.3.10 (H1): a sibling skinsrv pushed a freshly cached texture
++/// (broadcast_texture). Store the png + its origin url so this instance's
++/// /t/ server (the fixed texture port owner, most importantly) can answer
++/// engine fetches for it immediately. Loopback-only callers; never re-broadcasts.
++fn texture_push(core: &SharedCore, seg: &str, body: &[u8], raw: &str) -> (&'static str, &'static str, Vec<u8>) {
++    let key = seg.split('?').next().unwrap_or("").trim_matches('/').to_string();
++    let ok_key = key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit());
++    let origin = raw.split_once("?o=").and_then(|(_, q)| {
++        let end = q.find(' ').unwrap_or(q.len());
++        Some(urldecode(&q[..end]))
++    }).unwrap_or_default();
++    if !ok_key || !body.starts_with(&[0x89, b'P', b'N', b'G']) || body.len() > 4_000_000 {
++        return ("400 Bad Request", "text/plain", b"bad push".to_vec());
++    }
++    if let Some(p) = cache_path(core, &key) {
++        crate::util::write_file(&p, body);
++        if origin.starts_with("http") {
++            crate::util::write_file(&textures_cache_dir(core).join(format!("url-{}", key)), origin.as_bytes());
++        }
++        ("200 OK", "text/plain", b"l21".to_vec())
++    } else {
++        ("500 Internal Server Error", "text/plain", b"no cache dir".to_vec())
++    }
+ }
+ 
+ /// Snapshot of what we need from the core (taken under a single short lock).
+@@ -455,7 +635,7 @@ fn snapshot_me(core: &SharedCore) -> Me {
+ /// makes it trust the profile-provided texture URLs (our local proxy) instead
+ /// of rejecting every non-textures.minecraft.net URL as invalid — that was
+ /// why ely.by skins never rendered ("check skins OK, game shows default").
+-fn discovery_json(me: &Me) -> Vec<u8> {
++fn discovery_json(me: &Me, texture_port: u16) -> Vec<u8> {
+     let base = format!("http://127.0.0.1:{}", me.port);
+     let j = serde_json::json!({
+         "environment": "prod",
+@@ -486,7 +666,11 @@ fn discovery_json(me: &Me) -> Vec<u8> {
+             "profiles": { "endpoints": {
+                 "getByName": { "uri": format!("{}/profileByName/{{name}}", base) },
+                 "getManyByName": { "uri": format!("{}/profilesByName", base) },
+-                "getTexture": { "uri": format!("{}/t/{{textureId}}", base), "validUri": true }
++                // v5.3.10 (H1): the texture endpoint carries the FIXED texture
++                // port — the engine compares profile urls against the port
++                // baked into its template, so every texture-facing url must
++                // agree with it (see texture_port()).
++                "getTexture": { "uri": format!("http://127.0.0.1:{}/t/{{textureId}}", texture_port), "validUri": true }
+             }},
+             "telemetry": { "endpoints": {
+                 "sendEvents": { "uri": format!("{}/events", base) }
+@@ -567,6 +751,12 @@ fn urldecode(s: &str) -> String {
+ /// are ignored by strict authlib parsers (verified in v5.3.6 against the
+ /// engine's has_joined consumer), so adding them here is safe for every
+ /// client that reads this answer.
++/// v5.3.9: the property is built by textures_property() — the engine's
++/// render side drops an UNSIGNED guest textures property (rig A/B), so the
++/// signature field is now always present. This answer doubles as the skin
++/// source for an ARRIVING player: the host's engine consumes it right after
++/// the join handshake, which is exactly the path that showed the default
++/// skin for every friend since v1.
+ fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+     let tex_b64 = b64e(serde_json::to_string(tex).unwrap_or_default().as_bytes());
+     let skin_url = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap_or("");
+@@ -585,7 +775,7 @@ fn hasjoined_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+     serde_json::to_vec(&serde_json::json!({
+         "id": uuid.replace('-', "").to_lowercase(),
+         "name": name,
+-        "properties": [{"name": "textures", "value": tex_b64}],
++        "properties": [textures_property(&tex_b64)],
+         "skins": skins,
+         "capes": capes,
+         "privileges": privileges_scopes(),
+@@ -623,7 +813,8 @@ fn offline_hasjoined(core: &SharedCore, name: &str) -> (&'static str, &'static s
+         let url = format!("https://skinsystem.ely.by/skins/{}", crate::util::url_encode(&name));
+         match cache_skin_bytes(core, &net, &url) {
+             Some(key) => {
+-                let base = format!("http://127.0.0.1:{}", { core.lock().unwrap().skinsrv_port });
++                // v5.3.10 (H1): texture base = fixed texture port
++                let base = format!("http://127.0.0.1:{}", texture_port_of(core));
+                 serde_json::json!({ "textures": { "SKIN": {
+                     "url": format!("{}/t/{}{}", base, TEMPLATE_PAD, key),
+                     "metadata": { "model": "standard" }
+@@ -695,6 +886,10 @@ fn cache_skin_bytes(core: &SharedCore, net: &crate::net::Net, url: &str) -> Opti
+     // v5.3.4: remember where this texture came from — serve_texture uses the
+     // map to self-heal a wiped png instead of answering 404 (default skin).
+     crate::util::write_file(&textures_cache_dir(core).join(format!("url-{}", key)), url.as_bytes());
++    // v5.3.10 (H1): share the png with every sibling skinsrv on this machine —
++    // the fixed texture port's owner must be able to answer any local engine's
++    // fetch the moment any local instance caches the png.
++    broadcast_texture(core, &key, &data, url);
+     Some(key)
+ }
+ 
+@@ -881,7 +1076,9 @@ fn local_skin(core: &SharedCore) -> (&'static str, &'static str, Vec<u8>) {
+ /// no longer carry a ".png" suffix (the engine parses the texture id as the
+ /// last path segment, Mojang shape), and capes are proxied too.
+ fn rewrite_skin_urls(core: &SharedCore, net: &crate::net::Net, tex: &mut Value) {
+-    let port = { core.lock().unwrap().skinsrv_port };
++    // v5.3.10 (H1): the texture base is the FIXED texture port, never this
++    // instance's session port — see texture_port().
++    let port = texture_port_of(core);
+     let base = format!("http://127.0.0.1:{}", port);
+     let Some(texobj) = tex.pointer_mut("/textures").and_then(|v| v.as_object_mut()) else { return };
+     for kind in ["SKIN", "CAPE"] {
+@@ -946,7 +1143,9 @@ fn ely_name_from_skin_host(url: &str) -> Option<String> {
+ }
+ 
+ fn textures_value(me: &Me, core: &SharedCore, net: &crate::net::Net) -> Value {
+-    let base = format!("http://127.0.0.1:{}", me.port);
++    // v5.3.10 (H1): texture urls follow the fixed texture port (me.port is
++    // this instance's SESSION port and must NOT leak into texture urls).
++    let base = format!("http://127.0.0.1:{}", texture_port_of(core));
+     // v5.3.4: track WHICH source filled the own skin — the one-line
+     // "own-skin src=..." entry in skinsrv.log answers "why is my skin
+     // default": src=none means the profile carried no SKIN at all.
+@@ -1098,7 +1297,10 @@ fn profile_json(name: &str, uuid: &str, tex: &Value) -> Vec<u8> {
+         "id": dashed(uuid),
+         "name": name,
+         "properties": [
+-            {"name": "textures", "value": tex_b64},
++            // v5.3.9: signed — getProfileById/profile fetches feed the same
++            // signature-gated consumer as hasJoined (the lan server also
++            // forwards this profile's property inside its player list).
++            textures_property(&tex_b64),
+             {"name": "privileges", "value": priv_b64}
+         ],
+         "privileges": privileges_scopes(),
+@@ -1263,7 +1465,9 @@ fn profiles_many(core: &SharedCore, body: &[u8]) -> (&'static str, &'static str,
+ }
+ 
+ /// Fetch a player profile from ely.by and rewrite the SKIN url through the
+-/// local texture proxy. The profile is returned unsigned (engine-safe).
++/// local texture proxy. v5.3.9: the rewritten property keeps a signature
++/// field (the engine's gate checks presence only — see PROPERTY_SIGNATURE),
++/// so profile fetches for OTHER players survive the render-side gate too.
+ /// v5.1.4: the successful answer is cached on disk; when ely.by is down the
+ /// last known-good profile is served stale instead of a 404.
+ fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static str, Vec<u8>) {
+@@ -1283,8 +1487,13 @@ fn fetch_ely_profile(core: &SharedCore, uuid: &str) -> (&'static str, &'static s
+                     let Ok(mut t) = serde_json::from_slice::<serde_json::Value>(&decoded) else { continue };
+                     rewrite_skin_urls(core, &net, &mut t);
+                     let new_b64 = b64e(serde_json::to_string(&t).unwrap_or_default().as_bytes());
+-                    // replace the property with the unsigned rewritten value
+-                    *pr = serde_json::json!({ "name": "textures", "value": new_b64 });
++                    // v5.3.9: replace the property with the rewritten value AND
++                    // keep a signature field on it. The url rewrite invalidates
++                    // ely.by's real signature anyway (ely.by signs its original
++                    // value), and the engine only checks the field's PRESENCE
++                    // (rig A/B) — the placeholder passes, the property survives
++                    // the render-side gate.
++                    *pr = textures_property(&new_b64);
+                     tex = t;
+                 }
+             }
+@@ -1314,6 +1523,41 @@ mod tests {
+         serde_json::from_slice(&b64decode(val)).unwrap()
+     }
+ 
++    /// v5.3.9 regression: the engine's guest-skin consumer drops an UNSIGNED
++    /// textures property (rig A/B ground truth — the same answer with the
++    /// signature field present renders the real skin). Every property builder
++    /// must therefore carry PROPERTY_SIGNATURE: hasJoined (the arriving-player
++    /// skin source) and profile_json (getProfileById / the lan server's
++    /// player-list source).
++    #[test]
++    fn textures_property_always_carries_signature() {
++        let tex = serde_json::json!({
++            "textures": { "SKIN": {
++                "url": format!("http://127.0.0.1:26230/t/{}abc123", TEMPLATE_PAD),
++                "metadata": { "model": "slim" }
++            }}
++        });
++        let tex_b64 = b64e(serde_json::to_string(&tex).unwrap().as_bytes());
++
++        let hj: serde_json::Value = serde_json::from_slice(
++            &hasjoined_json("Tester", "7d08b27120a73437b804d503b5e1af73", &tex)).unwrap();
++        assert_eq!(hj.pointer("/properties/0/name").and_then(|v| v.as_str()), Some("textures"));
++        assert_eq!(hj.pointer("/properties/0/signature").and_then(|v| v.as_str()),
++                   Some(PROPERTY_SIGNATURE), "hasJoined property must carry the signature");
++        assert_eq!(hj.pointer("/properties/0/value").and_then(|v| v.as_str()), Some(tex_b64.as_str()));
++        // the value survives unchanged: the engine decodes the same tex json
++        assert_eq!(b64get(&hasjoined_json("Tester", "x", &tex)).pointer("/textures/SKIN/url"),
++                   tex.pointer("/textures/SKIN/url"));
++
++        let pf: serde_json::Value = serde_json::from_slice(
++            &profile_json("Tester", "7d08b271-20a7-3437-b804-d503b5e1af73", &tex)).unwrap();
++        assert_eq!(pf.pointer("/properties/0/signature").and_then(|v| v.as_str()),
++                   Some(PROPERTY_SIGNATURE), "profile property must carry the signature");
++        assert_eq!(pf.pointer("/properties/1/name").and_then(|v| v.as_str()), Some("privileges"));
++        assert_eq!(b64get(&profile_json("Tester", "x", &tex)).pointer("/textures/SKIN/url"),
++                   tex.pointer("/textures/SKIN/url"));
++    }
++
+     #[test]
+     fn skin_pipeline_end_to_end() {
+         let base = std::env::temp_dir().join(format!("l21-skin-test-{}", std::process::id()));
+@@ -2266,4 +2510,111 @@ mod hasjoined_tests {
+                    "the answer must carry the REAL uuid so skins/identity stay consistent");
+         let _ = std::fs::remove_dir_all(&base);
+     }
+-}
+\ No newline at end of file
++}
++// ---------------------------------------------------------------- v5.3.10 H1 tests
++#[cfg(test)]
++mod texture_port_tests {
++    use super::*;
++    use crate::core::Core;
++
++    fn tiny_png() -> Vec<u8> {
++        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([30, 200, 90, 255]));
++        let mut buf = std::io::Cursor::new(Vec::new());
++        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
++        buf.into_inner()
++    }
++
++    fn fresh_core() -> (crate::core::SharedCore, std::path::PathBuf) {
++        let base = std::env::temp_dir().join(format!("l21-h1-{}-{}", std::process::id(), std::time::SystemTime::now().elapsed().unwrap_or_default().as_nanos()));
++        let _ = std::fs::remove_dir_all(&base);
++        let paths = crate::paths::AppPaths::with_base(base.clone());
++        paths.create_dirs();
++        let core = std::sync::Arc::new(std::sync::Mutex::new(Core::new(paths, false)));
++        (core, base)
++    }
++
++    /// H1 core invariant: texture urls follow core.texture_port (the fixed
++    /// texture port in normal mode), NEVER this instance's session port.
++    /// Network-free: the textures.minecraft.net branch of rewrite_skin_urls
++    /// only rewrites the url (the png is fetched by the engine's /t/ request).
++    #[test]
++    fn texture_urls_follow_texture_port() {
++        let (core, base) = fresh_core();
++        let net = crate::net::Net::new();
++        {
++            let mut c = core.lock().unwrap();
++            c.skinsrv_port = 26231; // second instance session port
++            c.texture_port = 26231; // per-instance fallback mode
++        }
++        let mut tex = serde_json::json!({
++            "textures": { "SKIN": { "url": "https://textures.minecraft.net/texture/abc123def" } }
++        });
++        rewrite_skin_urls(&core, &net, &mut tex);
++        let u = tex.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap().to_string();
++        assert!(u.starts_with("http://127.0.0.1:26231/t/zzzzzzzzzzzzzzz"),
++                "per-instance mode must write its own port: {}", u);
++        // fixed-port mode: urls switch to 26230 even though the session port stays 26231
++        { core.lock().unwrap().texture_port = texture_port(); }
++        let mut tex2 = serde_json::json!({
++            "textures": { "SKIN": { "url": "https://textures.minecraft.net/texture/abc123def" } }
++        });
++        rewrite_skin_urls(&core, &net, &mut tex2);
++        let u2 = tex2.pointer("/textures/SKIN/url").and_then(|v| v.as_str()).unwrap().to_string();
++        assert!(u2.starts_with(&format!("http://127.0.0.1:{}/t/{}", texture_port(), TEMPLATE_PAD)),
++                "fixed-port mode must write the texture port: {}", u2);
++        // discovery getTexture must carry the same port
++        {
++            let mut c = core.lock().unwrap();
++            c.session = Some(crate::core::AppSession {
++                mode: "offline".into(), name: "H1Tester".into(),
++                uuid: crate::util::offline_uuid("H1Tester"), access_token: String::new(),
++                skin_url: String::new(), skin_model: String::new(), logged: true,
++            });
++        }
++        let me = snapshot_me(&core);
++        let d: serde_json::Value = serde_json::from_slice(&discovery_json(&me, texture_port_of(&core))).unwrap();
++        let gt = d.pointer("/discovery/profiles/endpoints/getTexture/uri").and_then(|v| v.as_str()).unwrap().to_string();
++        assert!(gt.starts_with(&format!("http://127.0.0.1:{}/t/", texture_port())),
++                "discovery getTexture must name the texture port: {}", gt);
++        let _ = std::fs::remove_dir_all(&base);
++    }
++
++    /// The /t-push endpoint (cache broadcast) must store the png so /t/
++    /// serves it back — this is what lets the fixed texture port's owner
++    /// answer engine fetches for skins cached by sibling instances.
++    #[test]
++    fn texture_push_stores_png_for_serving() {
++        use std::io::{Read as _, Write as _};
++        let (core, base) = fresh_core();
++        let srv = start(core.clone()).expect("skinsrv starts");
++        {
++            let mut c = core.lock().unwrap();
++            c.skinsrv_port = srv.port;
++            c.texture_port = srv.port;
++        }
++        let key = "0123456789abcdef0123456789abcdef";
++        let body = tiny_png();
++        let origin = "https://example.org/skin.png";
++        // raw POST — http_post_json would mangle binary bytes
++        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], srv.port));
++        let mut s = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
++        let head = format!(
++            "POST /t-push/{}?o={} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++            key, crate::util::url_encode(origin), body.len());
++        s.write_all(head.as_bytes()).unwrap();
++        s.write_all(&body).unwrap();
++        let mut resp = Vec::new();
++        s.read_to_end(&mut resp).unwrap();
++        let rtext = String::from_utf8_lossy(&resp).to_string();
++        assert!(rtext.starts_with("HTTP/1.1 200"), "push must be accepted: {}", rtext.lines().next().unwrap_or(""));
++
++        // the pushed key must now be served through /t/ (with the z pad)
++        let net = crate::net::Net::new();
++        let url = format!("http://127.0.0.1:{}/t/{}{}", srv.port, TEMPLATE_PAD, key);
++        let png = net.http_get(&url).unwrap();
++        assert_eq!(png, body, "pushed png must be served back via /t/");
++        // (the origin url map for self-heal is written by texture_push; the
++        // GET roundtrip above is the contract that matters here)
++        let _ = std::fs::remove_dir_all(&base);
++    }
++}
