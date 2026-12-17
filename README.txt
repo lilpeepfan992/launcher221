@@ -1,5 +1,27 @@
-launcher21 v5.3.11 — PLAY WITH FRIENDS: tunnel multiplayer without port forwarding
+launcher21 v5.3.12 — JAVA MODS: real Fabric/Forge jars from Modrinth + .mrpack import
 ===================================================================================
+
+WHAT'S NEW IN 5.3.12 (JAVA-EDITION MODS)
+---------------------------
+1. NEW "JAVA MODS" PAGE. Search Modrinth mods and install the jar straight
+   into game/mods (the folder the Java client's Fabric Loader scans on the
+   next launch). The search facet follows the active loader: Forge when its
+   profile is installed, Fabric otherwise (the launcher auto-installs Fabric
+   for MC 26.3 on every Java launch). Downloads are sha1-verified, progress
+   is shown on the Play page; the chosen version prefers an exact build for
+   the selected MC version and falls back to the loader's latest.
+2. MANAGE INSTALLED JARS: Disable moves a jar into game/mods-disabled (it
+   stops loading), Enable brings it back, Delete removes it. horizoncore-*.jar
+   is protected — the launcher re-extracts it on every launch.
+3. MODPACK IMPORT (.mrpack). "Import .mrpack" on the Java Mods page installs
+   a whole Modrinth modpack: every index file lands in its game folder
+   (mods/, shaderpacks/, config/...), sha1-checked, server-only files are
+   skipped, overrides/ is unpacked, and the fabric-loader/forge dependency is
+   installed automatically. Already-downloaded files with a matching sha1 are
+   kept, so a repeated import only fetches what failed.
+4. HEADLESS RIG MODE: launcher21 --mrpack pack.mrpack imports a modpack with
+   no GUI (exit 0 = success) — verified end-to-end against the real
+   cdn.modrinth.com with sha1 check and overrides.
 
 WHAT'S NEW IN 5.3.11 (MULTIPLAYER / NETPLAY)
 ---------------------------
@@ -68,8 +90,8 @@ SETUP IN 30 SECONDS (HOST A GAME FOR FRIENDS)
 
 FILES IN THIS PACKAGE
 ---------------------------
-launcher21(.exe)      — the launcher (GUI, --headless, --selftest, --lan-rig)
+launcher21(.exe)      — the launcher (GUI, --headless, --selftest, --mrpack, --lan-rig)
 horizon-relay(.exe)   — the self-hosted relay server (run it on a VPS)
 README.txt            — this file
-Full Russian release notes: RELEASE_NOTES-v5.3.11.md in the repo
+Full Russian release notes: RELEASE_NOTES-v5.3.12.md in the repo
 (lilpeepfan992/launcher221), relay sources and docs in relay/.
