@@ -1,0 +1,257 @@
+diff --git a/src/ui.rs b/src/ui.rs
+index d0453cc..3b8f79c 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -63,6 +63,7 @@ pub struct Snap {
+     pub engine_files_ok: bool,
+     pub local_skin: bool,
+     pub detail: Option<(CatalogKind, CatalogItem, crate::core::DetailState)>, // v5.3.7
++    pub jm: crate::javamods::JavaModsPage, // v5.3.12: Java-mods page state
+ }
+ 
+ pub fn snapshot(core: &SharedCore) -> Snap {
+@@ -82,6 +83,7 @@ pub fn snapshot(core: &SharedCore) -> Snap {
+         engine_files_ok: c.paths.client_bin.is_file() && c.paths.prepare_bin.is_file(),
+         local_skin: c.local_skin.is_file(),
+         detail: c.detail.clone(),
++        jm: c.jm.clone(),
+     }
+ }
+ 
+@@ -124,6 +126,12 @@ enum Action {
+     CloseDetail,
+     LoadMore(CatalogKind),
+     InstallVersion { kind: CatalogKind, version: crate::catalog::DetailVersion, title: String },
++    // v5.3.12: Java-mods page (Modrinth jars for the Java client) + .mrpack import
++    JavaModsSearch,
++    JavaModsInstall { id: String, title: String },
++    JavaModsToggle { name: String, enable: bool },
++    JavaModsDelete { name: String },
++    MrpackImport(std::path::PathBuf),
+ }
+ 
+ // ---------------------------------------------------------------- app
+@@ -394,13 +402,14 @@ impl eframe::App for App {
+         }
+ 
+         // ---------------- sidebar
+-        let nav: [(usize, &str, &str); 7] = [
++        let nav: [(usize, &str, &str); 8] = [
+             (0, "home", "Home"),
+             (1, "play", "Play"),
+             (2, "mods", "Mods"),
+             (3, "packs", "Resource Packs"),
+             (4, "maps", "Maps"),
+             (5, "shaders", "Shaders"),
++            (7, "mods", "Java Mods"),
+             (6, "settings", "Settings"),
+         ];
+         egui::SidePanel::left("nav").exact_width(210.0_f32).show(ctx, |ui| {
+@@ -450,6 +459,7 @@ impl eframe::App for App {
+                 3 => self.ui_catalog(ui, &s, &mut actions, CatalogKind::Packs),
+                 4 => self.ui_catalog(ui, &s, &mut actions, CatalogKind::Maps),
+                 5 => self.ui_catalog(ui, &s, &mut actions, CatalogKind::Shaders),
++                7 => self.ui_javamods(ui, &s, &mut actions), // v5.3.12
+                 _ => self.ui_settings(ui, &s, &mut actions),
+             }
+         });
+@@ -464,6 +474,9 @@ impl eframe::App for App {
+                 // v5.3.2: a png chosen for the skin — apply it, don't install
+                 self.skin_path_field = path.to_string_lossy().into_owned();
+                 actions.push(Action::ApplySkin(SkinSource::Path(self.skin_path_field.clone())));
++            } else if kind == crate::javamods::MRPACK_PICK {
++                // v5.3.12: a .mrpack chosen for import — never InstallLocal
++                actions.push(Action::MrpackImport(path));
+             } else {
+                 self.local_path[kind] = path.to_string_lossy().into_owned();
+                 actions.push(Action::InstallLocal(path));
+@@ -603,6 +616,19 @@ impl App {
+             Action::InstallVersion { kind, version, title } =>
+                 run_job(self.core.clone(), self.net.clone(), self.echo,
+                         Job::InstallVersion { kind, version, title }),
++            Action::JavaModsSearch =>
++                run_job(self.core.clone(), self.net.clone(), self.echo, Job::JavaModsSearch),
++            Action::JavaModsInstall { id, title } =>
++                run_job(self.core.clone(), self.net.clone(), self.echo,
++                        Job::JavaModsInstall { id, title }),
++            Action::JavaModsToggle { name, enable } =>
++                run_job(self.core.clone(), self.net.clone(), self.echo,
++                        Job::JavaModsToggle { name, enable }),
++            Action::JavaModsDelete { name } =>
++                run_job(self.core.clone(), self.net.clone(), self.echo,
++                        Job::JavaModsDelete { name }),
++            Action::MrpackImport(p) =>
++                run_job(self.core.clone(), self.net.clone(), self.echo, Job::MrpackImport(p)),
+             Action::Reinstall => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Reinstall),
+             Action::Probe => run_job(self.core.clone(), self.net.clone(), self.echo, Job::Probe),
+         }
+@@ -717,6 +743,7 @@ impl App {
+             card(ui, "Maps", "maps", 4);
+             card(ui, "Resource Packs", "packs", 3);
+             card(ui, "Shaders", "shaders", 5);
++            card(ui, "Java Mods", "mods", 7); // v5.3.12
+         });
+     }
+ 
+@@ -853,6 +880,161 @@ impl App {
+         });
+     }
+ 
++    // ------------------------------------------------------------- java mods
++    // v5.3.12: Java-edition mod support — Modrinth jars into game/mods for the
++    // Java client (Fabric Loader scans that folder), enable/disable, delete,
++    // .mrpack modpack import. Loader facet follows the active loader
++    // (forge when installed, fabric otherwise — java_launch auto-installs it).
++    fn ui_javamods(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>) {
++        use crate::javamods::MRPACK_PICK;
++        ui.add_space(8.0_f32);
++        ui.horizontal(|ui| {
++            if let Some(t) = self.tex.get("mods") {
++                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(26.0_f32)));
++            }
++            ui.heading("Java Mods");
++        });
++        ui.separator();
++
++        let jm = &s.jm;
++        // header: which game version + loader, actions
++        ui.horizontal(|ui| {
++            let ver = if s.cfg.mc_version.is_empty() { crate::core::MC_VERSION } else { s.cfg.mc_version.as_str() };
++            ui.label(RichText::new(format!("Java-клиент MC {} — jar-моды из game/mods", ver)).weak());
++            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
++                if ui.add(egui::Button::new(RichText::new("Import .mrpack").strong())).clicked() {
++                    actions.push(Action::PickFile { kind: MRPACK_PICK });
++                }
++                if ui.small_button("Open mods folder").clicked() {
++                    actions.push(Action::OpenPath(s.data_dir.join("game/mods")));
++                }
++            });
++        });
++        if !jm.last_msg.is_empty() {
++            egui::Frame::default().fill(COL_CARD).inner_margin(6.0_f32).show(ui, |ui| {
++                ui.set_min_width(ui.available_width());
++                ui.label(RichText::new(jm.last_msg.clone()).weak());
++            });
++        }
++        ui.add_space(4.0_f32);
++
++        // installed mods: toggle / delete (HorizonCore is protected)
++        egui::ScrollArea::vertical().auto_shrink([false, false])
++            .max_height(ui.available_height() * 0.32_f32).show(ui, |ui| {
++            if jm.installed.is_empty() {
++                ui.label(RichText::new("game/mods пуст — найдите моды ниже или импортируйте .mrpack").weak());
++            }
++            for m in &jm.installed {
++                ui.horizontal(|ui| {
++                    let name = m.name.trim_end_matches(".disabled").to_string();
++                    let title = if m.system { format!("{}  (HorizonCore — системный)", name) } else { name.clone() };
++                    ui.label(RichText::new(&title).strong());
++                    ui.label(RichText::new(crate::util::fmt_bytes(m.size)).small().color(COL_TEXT_DIM));
++                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
++                        if m.system {
++                            ui.label(RichText::new("защищён").small().color(COL_TEXT_DIM));
++                        } else if m.disabled {
++                            if ui.small_button("Enable").clicked() {
++                                actions.push(Action::JavaModsToggle { name: name.clone(), enable: true });
++                            }
++                            if ui.small_button("Delete").clicked() {
++                                actions.push(Action::JavaModsDelete { name: name.clone() });
++                            }
++                            ui.label(RichText::new("выключен").small().color(COL_ERR));
++                        } else {
++                            if ui.small_button("Disable").clicked() {
++                                actions.push(Action::JavaModsToggle { name: name.clone(), enable: false });
++                            }
++                            if ui.small_button("Delete").clicked() {
++                                actions.push(Action::JavaModsDelete { name: name.clone() });
++                            }
++                        }
++                    });
++                });
++                ui.separator();
++            }
++        });
++        ui.add_space(6.0_f32);
++
++        // search row — same stability pattern as ui_catalog
++        let mut q = jm.query.clone();
++        ui.horizontal(|ui| {
++            let resp = ui.add(egui::TextEdit::singleline(&mut q)
++                .id(egui::Id::new("javamods_search"))
++                .hint_text("Search Modrinth mods (Fabric/Forge jars)...")
++                .desired_width(ui.available_width() - 130.0_f32));
++            if resp.changed() {
++                if let Ok(mut c) = self.core.lock() { c.jm.query = q.clone(); }
++            }
++            let search_now = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
++                || ui.add(egui::Button::new(RichText::new("Search").strong())).clicked();
++            if search_now {
++                if let Ok(mut c) = self.core.lock() { c.jm.query = q.clone(); c.jm.offset = 0; }
++                actions.push(Action::JavaModsSearch);
++            }
++        });
++        if jm.loading { ui.add(egui::Spinner::new()); }
++        if !jm.busy.is_empty() { ui.label(RichText::new(jm.busy.clone()).weak()); }
++        if !jm.error.is_empty() { ui.label(RichText::new(jm.error.clone()).color(COL_ERR)); }
++
++        // results
++        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
++            for it in &jm.results {
++                egui::Frame::default().fill(COL_CARD).inner_margin(8.0_f32).show(ui, |ui| {
++                    ui.horizontal(|ui| {
++                        if it.icon_url.is_empty() || s.icon_failed.contains(&it.icon_url) {
++                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0_f32), egui::Sense::hover());
++                            ui.painter().rect_filled(rect, 4.0_f32, COL_PANEL);
++                        } else if let Some((rgba, size)) = s.icon_pixels.get(&it.icon_url) {
++                            if size[0] > 0 && size[1] > 0 {
++                                let tex = ui.ctx().load_texture(&it.icon_url,
++                                    egui::ColorImage::from_rgba_unmultiplied(*size, rgba),
++                                    egui::TextureOptions::default());
++                                ui.add(egui::Image::new(&tex).max_size(Vec2::splat(44.0_f32)));
++                            }
++                        } else {
++                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0_f32), egui::Sense::hover());
++                            ui.painter().rect_filled(rect, 4.0_f32, COL_PANEL);
++                        }
++                        ui.vertical(|ui| {
++                            ui.horizontal(|ui| {
++                                ui.label(RichText::new(&it.title).strong().size(17.0_f32));
++                                if !it.author.is_empty() {
++                                    ui.label(RichText::new(it.author.clone()).small().color(COL_TEXT_DIM));
++                                }
++                                ui.label(RichText::new(crate::util::fmt_downloads(it.downloads)).small().color(COL_TEXT_DIM));
++                            });
++                            ui.label(RichText::new(first_line(&it.desc)).small().color(COL_TEXT_DIM));
++                        });
++                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
++                            if ui.add(egui::Button::new(RichText::new("Install").strong())).clicked() {
++                                actions.push(Action::JavaModsInstall { id: it.id.clone(), title: it.title.clone() });
++                            }
++                            if ui.small_button("Modrinth").clicked() {
++                                let url = if it.slug.is_empty() {
++                                    format!("https://modrinth.com/mod/{}", it.id)
++                                } else {
++                                    format!("https://modrinth.com/mod/{}", it.slug)
++                                };
++                                actions.push(Action::OpenUrl(url));
++                            }
++                        });
++                    });
++                });
++            }
++            // pagination
++            if jm.total as usize > jm.results.len() + jm.offset && jm.results.len() == 20 {
++                ui.horizontal(|ui| {
++                    if ui.button("More results").clicked() {
++                        if let Ok(mut c) = self.core.lock() { c.jm.offset += 20; }
++                        actions.push(Action::JavaModsSearch);
++                    }
++                    ui.label(RichText::new(format!("всего: {}", jm.total)).small().color(COL_TEXT_DIM));
++                });
++            }
++        });
++    }
++
+     // ------------------------------------------------------------- catalogs
+     fn ui_catalog(&mut self, ui: &mut egui::Ui, s: &Snap, actions: &mut Vec<Action>, kind: CatalogKind) {
+         let idx = kind.idx();
