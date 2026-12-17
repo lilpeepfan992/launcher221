@@ -1,0 +1,664 @@
+diff --git a/src/javamods.rs b/src/javamods.rs
+new file mode 100644
+index 0000000..31e2a6e
+--- /dev/null
++++ b/src/javamods.rs
+@@ -0,0 +1,658 @@
++// javamods.rs — v5.3.12: Java-edition mod support (Modrinth jars) for the
++// Java client path (java_launch runs Fabric Loader, which scans game/mods).
++//   • search   — api.modrinth.com/v2/search, project_type:mod, facet by the
++//                active loader category (forge when installed, fabric otherwise)
++//   • install  — pick the best version for (loader, selected MC version),
++//                download the primary file into game/mods, verify sha1
++//   • manage   — enable/disable (move to game/mods-disabled), delete
++//                (horizoncore-*.jar is protected: re-extracted on launch)
++//   • import   — .mrpack (Modrinth modpack): modrinth.index.json files → game
++//                dirs, overrides/* copied, loader dependency auto-installed
++use crate::core::*;
++use crate::core::SharedCore;
++use crate::net::Net;
++use crate::util::*;
++use serde_json::Value;
++use std::path::{Path, PathBuf};
++
++const HMOD_PREFIX: &str = "horizoncore-";
++const JM_LIMIT: usize = 20;
++pub const MRPACK_PICK: usize = 8; // FilePicker sentinel (0..3 = catalog tabs, 7 = skin)
++
++/// UI state of the Java-mods page (mirrored into Snap each frame).
++#[derive(Clone, Debug, Default)]
++pub struct JavaModsPage {
++    pub query: String,
++    pub results: Vec<CatalogItem>,
++    pub total: u64,
++    pub offset: usize,
++    pub loading: bool,
++    pub error: String,
++    pub searched_once: bool,
++    pub installed: Vec<ModEntry>,
++    pub busy: String,
++    pub last_msg: String,
++}
++
++#[derive(Clone, Debug)]
++pub struct ModEntry {
++    pub name: String,
++    pub size: u64,
++    pub disabled: bool,
++    pub system: bool, // horizoncore-*.jar — refreshed by every launch
++}
++
++// ---------------------------------------------------------------- helpers
++
++fn set_busy(core: &SharedCore, msg: &str) {
++    if let Ok(mut c) = core.lock() { c.jm.busy = msg.to_string(); }
++}
++fn clear_busy(core: &SharedCore) {
++    if let Ok(mut c) = core.lock() { c.jm.busy.clear(); }
++}
++fn jm_fail(core: &SharedCore, msg: String) {
++    if let Ok(mut c) = core.lock() { c.jm.last_msg = msg.clone(); }
++    say(core, &msg);
++    clear_busy(core);
++}
++fn jm_ok(core: &SharedCore, msg: String) {
++    if let Ok(mut c) = core.lock() { c.jm.last_msg = msg.clone(); }
++    say(core, &msg);
++    clear_busy(core);
++}
++
++/// Which loader the Java mods are managed for. Forge wins only when actually
++/// installed; Fabric is the default (java_launch auto-installs it on 26.3).
++pub fn active_loader(core: &SharedCore) -> &'static str {
++    let loaders_dir = { let c = core.lock().unwrap(); c.paths.loaders_dir.clone() };
++    if loaders_dir.join("forge/installed.json").is_file() { "forge" } else { "fabric" }
++}
++
++/// v5.3.12: mods-disabled lives next to game/mods.
++fn disabled_dir(core: &SharedCore) -> PathBuf {
++    let c = core.lock().unwrap();
++    c.paths.mods_disabled_dir.clone()
++}
++
++fn list_jars(dir: &Path, disabled: bool) -> Vec<ModEntry> {
++    let mut out = Vec::new();
++    if let Ok(rd) = std::fs::read_dir(dir) {
++        for e in rd.flatten() {
++            let p = e.path();
++            if !p.is_file() { continue; }
++            let name = e.file_name().to_string_lossy().to_string();
++            if !name.ends_with(".jar") { continue; }
++            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
++            let system = name.starts_with(HMOD_PREFIX);
++            out.push(ModEntry {
++                name, size,
++                disabled,
++                system,
++            });
++        }
++    }
++    out.sort_by(|a, b| a.name.cmp(&b.name));
++    out
++}
++
++pub fn scan_installed(core: &SharedCore) {
++    let mods_dir = { let c = core.lock().unwrap(); c.paths.mods_dir.clone() };
++    let dis_dir = disabled_dir(core);
++    mkdir_p(&dis_dir);
++    let mut all = list_jars(&mods_dir, false);
++    all.extend(list_jars(&dis_dir, true));
++    if let Ok(mut c) = core.lock() { c.jm.installed = all; }
++}
++
++// ---------------------------------------------------------------- search
++
++fn parse_search(body: &[u8]) -> Result<(Vec<CatalogItem>, u64), String> {
++    let j: Value = serde_json::from_slice(body).map_err(|_| "malformed response".to_string())?;
++    let total = j.get("total_hits").and_then(|v| v.as_u64()).unwrap_or(0);
++    let mut items = Vec::new();
++    if let Some(hits) = j.get("hits").and_then(|v| v.as_array()) {
++        for h in hits {
++            let mut it = CatalogItem {
++                source: "modrinth".into(),
++                id: h.get("project_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                slug: h.get("slug").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                title: h.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                author: h.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                desc: h.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                icon_url: h.get("icon_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++                downloads: h.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
++                ..Default::default()
++            };
++            if it.title.is_empty() { it.title = it.slug.clone(); }
++            if let Some(cats) = h.get("categories").and_then(|v| v.as_array()) {
++                for c in cats.iter().filter_map(|v| v.as_str()) { it.categories.push(c.to_string()); }
++            }
++            items.push(it);
++        }
++    }
++    Ok((items, total))
++}
++
++pub fn job_search(core: &SharedCore, net: &Net) {
++    let (query, offset, loader) = {
++        let c = core.lock().unwrap();
++        (c.jm.query.trim().to_string(), c.jm.offset, active_loader(core))
++    };
++    set_busy(core, "Searching Modrinth mods...");
++    {
++        let mut c = core.lock().unwrap();
++        c.jm.loading = true; c.jm.error.clear();
++    }
++    let facets = format!("[[\"project_type:mod\"],[\"categories:{}\"]]", loader);
++    let url = format!(
++        "https://api.modrinth.com/v2/search?limit={}&offset={}&query={}&facets={}&index=relevance",
++        JM_LIMIT, offset, url_encode(&query), url_encode(&facets));
++    let short = Net::short();
++    match short.http_get(&url) {
++        Ok(body) => match parse_search(&body) {
++            Ok((items, total)) => {
++                let mut urls: Vec<String> = Vec::new();
++                if let Ok(mut c) = core.lock() {
++                    c.jm.results = items; c.jm.total = total; c.jm.searched_once = true;
++                    urls = c.jm.results.iter().filter(|i| !i.icon_url.is_empty())
++                        .map(|i| i.icon_url.clone()).collect();
++                }
++                // queue icon fetches (same pattern as the catalog job_search)
++                for u in urls {
++                    let cc = core.clone(); let nn = net.clone(); let uu = u.clone();
++                    std::thread::spawn(move || crate::ui_icons::fetch_icon(&cc, &nn, &uu));
++                }
++            }
++            Err(e) => { if let Ok(mut c) = core.lock() { c.jm.error = e; } }
++        },
++        Err(e) => {
++            if let Ok(mut c) = core.lock() {
++                c.jm.error = format!("Modrinth is unreachable: {}", e);
++            }
++        }
++    }
++    if let Ok(mut c) = core.lock() { c.jm.loading = false; }
++    clear_busy(core);
++    scan_installed(core);
++}
++
++// ---------------------------------------------------------------- install
++
++/// Pick the best version index for (loader, mcver).
++/// Returns (index, quality): 0 = exact (loader + this MC version),
++/// 1 = loader matches, any game version (latest wins).
++pub fn pick_version(versions: &[Value], loader: &str, mcver: &str) -> Option<(usize, u8)> {
++    let lst = |v: &Value, key: &str| -> Vec<String> {
++        v.get(key).and_then(|x| x.as_array()).map(|a| {
++            a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect()
++        }).unwrap_or_default()
++    };
++    let mut exact: Option<usize> = None;
++    let mut loose: Option<usize> = None;
++    for (i, v) in versions.iter().enumerate() {
++        if !lst(v, "loaders").iter().any(|s| s == loader) { continue; }
++        if exact.is_none() && lst(v, "game_versions").iter().any(|s| s == mcver) { exact = Some(i); }
++        if loose.is_none() { loose = Some(i); }
++    }
++    if let Some(i) = exact { return Some((i, 0)); }
++    loose.map(|i| (i, 1))
++}
++
++/// Primary downloadable file of a version: (filename, url, sha1).
++pub fn primary_file(ver: &Value) -> Option<(String, String, String)> {
++    let files = ver.get("files")?.as_array()?;
++    let mut best: Option<&Value> = None;
++    for f in files {
++        if f.get("primary").and_then(|v| v.as_bool()).unwrap_or(false) { best = Some(f); break; }
++    }
++    let f = best.or_else(|| files.first())?;
++    let fname = f.get("filename").and_then(|v| v.as_str())?.to_string();
++    if !fname.ends_with(".jar") { return None; }
++    let url = f.get("url").and_then(|v| v.as_str())?.to_string();
++    let sha1 = f.pointer("/hashes/sha1").and_then(|v| v.as_str()).unwrap_or("").to_string();
++    Some((fname, url, sha1))
++}
++
++pub fn job_install(core: &SharedCore, net: &Net, id: &str, title: &str) {
++    let loader = active_loader(core);
++    let mcver = selected_version(core);
++    set_busy(core, &format!("{}: версии...", title));
++    let short = Net::short();
++    let body = match short.http_get(&format!(
++        "https://api.modrinth.com/v2/project/{}/version", url_encode(id))) {
++        Ok(b) => b,
++        Err(e) => { jm_fail(core, format!("{}: Modrinth недоступен: {}", title, e)); return; }
++    };
++    let versions: Vec<Value> = match serde_json::from_slice(&body) {
++        Ok(v) => v,
++        Err(_) => { jm_fail(core, format!("{}: битый список версий", title)); return; }
++    };
++    let (vi, quality) = match pick_version(&versions, loader, &mcver) {
++        Some(x) => x,
++        None => {
++            jm_fail(core, format!("{}: нет версии под лоадер {} (MC {})", title, loader, mcver));
++            return;
++        }
++    };
++    let ver = &versions[vi];
++    let (fname, url, sha1) = match primary_file(ver) {
++        Some(x) => x,
++        None => { jm_fail(core, format!("{}: у версии нет .jar-файла", title)); return; }
++    };
++    let mods_dir = { let c = core.lock().unwrap(); c.paths.mods_dir.clone() };
++    mkdir_p(&mods_dir);
++    let dest = mods_dir.join(&fname);
++    let core2 = core.clone();
++    let t2 = title.to_string();
++    let prog = move |p: f64, _l: &str| {
++        set_progress(&core2, Some((p as f32, format!("{}: {:.0}%", t2, p * 100.0))));
++    };
++    if let Err(e) = net.http_download(&url, &dest, &fname, &prog) {
++        set_progress(core, None);
++        jm_fail(core, format!("{}: не скачался {}: {}", title, fname, e));
++        return;
++    }
++    set_progress(core, None);
++    if !sha1.is_empty() {
++        let got = sha1_of_file(&dest);
++        if got != sha1.to_lowercase() {
++            remove_file(&dest);
++            jm_fail(core, format!("{}: sha1 не совпал, файл удалён", title));
++            return;
++        }
++    }
++    let note = if quality == 0 {
++        format!("{} {}", mcver, loader)
++    } else {
++        let vgs = ver.get("game_versions").and_then(|v| v.as_array())
++            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
++            .unwrap_or_default();
++        format!("последняя под {}: {}", loader, if vgs.is_empty() { "?" } else { &vgs[..vgs.len().min(60)] })
++    };
++    jm_ok(core, format!("{}: {} → game/mods ({})", title, fname, note));
++    scan_installed(core);
++}
++
++// ---------------------------------------------------------------- manage
++
++pub fn job_toggle(core: &SharedCore, name: &str, enable: bool) {
++    if name.starts_with(HMOD_PREFIX) {
++        jm_fail(core, format!("{}: HorizonCore — системный мод, переключать нельзя", name));
++        return;
++    }
++    let mods_dir = { let c = core.lock().unwrap(); c.paths.mods_dir.clone() };
++    let dis_dir = disabled_dir(core);
++    mkdir_p(&dis_dir);
++    let (src, dst) = if enable { (dis_dir.join(name), mods_dir.join(name)) }
++                     else { (mods_dir.join(name), dis_dir.join(name)) };
++    if !src.is_file() {
++        jm_fail(core, format!("{}: файл не найден", name));
++        scan_installed(core);
++        return;
++    }
++    match std::fs::rename(&src, &dst) {
++        Ok(()) => jm_ok(core, if enable {
++            format!("{}: включён (появится при следующем запуске)", name)
++        } else {
++            format!("{}: выключен (перенесён в mods-disabled)", name)
++        }),
++        Err(e) => jm_fail(core, format!("{}: {}", name, e)),
++    }
++    scan_installed(core);
++}
++
++pub fn job_delete(core: &SharedCore, name: &str) {
++    if name.starts_with(HMOD_PREFIX) {
++        jm_fail(core, format!("{}: HorizonCore — системный мод, удалять нельзя", name));
++        return;
++    }
++    let mods_dir = { let c = core.lock().unwrap(); c.paths.mods_dir.clone() };
++    let dis_dir = disabled_dir(core);
++    let mut deleted = false;
++    for d in [&mods_dir, &dis_dir] {
++        let p = d.join(name);
++        if p.is_file() {
++            remove_file(&p);
++            deleted = true;
++        }
++    }
++    if deleted {
++        jm_ok(core, format!("{}: удалён", name));
++    } else {
++        jm_fail(core, format!("{}: файл не найден", name));
++    }
++    scan_installed(core);
++}
++
++// ---------------------------------------------------------------- .mrpack import
++
++#[derive(Clone, Debug)]
++pub struct MrpackFile { pub path: String, pub url: String, pub sha1: String, pub skip_client: bool }
++
++#[derive(Clone, Debug, Default)]
++pub struct MrpackIndex { pub deps: Vec<(String, String)>, pub files: Vec<MrpackFile> }
++
++/// Reject absolute paths, "..", drive prefixes — modpack paths must stay
++/// inside the game folder.
++pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
++    if p.is_empty() { return None; }
++    let pb = Path::new(p);
++    if pb.is_absolute() { return None; }
++    let mut out = PathBuf::new();
++    for comp in pb.components() {
++        match comp {
++            std::path::Component::Normal(c) => out.push(c),
++            std::path::Component::CurDir => {}
++            _ => return None,
++        }
++    }
++    if out.as_os_str().is_empty() { None } else { Some(out) }
++}
++
++pub fn parse_mrpack_index(bytes: &[u8]) -> Result<MrpackIndex, String> {
++    let j: Value = serde_json::from_slice(bytes)
++        .map_err(|e| format!("modrinth.index.json: {}", e))?;
++    if j.get("formatVersion").and_then(|v| v.as_u64()).unwrap_or(0) < 1 {
++        return Err("formatVersion < 1 — это не Modrinth-сборка".into());
++    }
++    let mut out = MrpackIndex::default();
++    if let Some(m) = j.get("dependencies").and_then(|v| v.as_object()) {
++        for (k, v) in m {
++            if let Some(s) = v.as_str() { out.deps.push((k.to_string(), s.to_string())); }
++        }
++    }
++    if let Some(arr) = j.get("files").and_then(|v| v.as_array()) {
++        for f in arr {
++            let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
++            if safe_rel_path(&path).is_none() { continue; }
++            let url = f.get("downloads").and_then(|v| v.as_array())
++                .and_then(|a| a.first()).and_then(|v| v.as_str())
++                .unwrap_or("").to_string();
++            let sha1 = f.pointer("/hashes/sha1").and_then(|v| v.as_str())
++                .unwrap_or("").to_string();
++            let env_client = f.pointer("/env/client").and_then(|v| v.as_str())
++                .unwrap_or("required").to_string();
++            out.files.push(MrpackFile {
++                path, url, sha1,
++                skip_client: env_client == "unsupported",
++            });
++        }
++    }
++    Ok(out)
++}
++
++fn zip_read_entry<R: std::io::Read + std::io::Seek>(
++    z: &mut zip::ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
++    let mut e = z.by_name(name).map_err(|_| format!("{} не найден в архиве", name))?;
++    let mut buf = Vec::new();
++    std::io::Read::read_to_end(&mut e, &mut buf).map_err(|e| e.to_string())?;
++    Ok(buf)
++}
++
++pub fn job_import_mrpack(core: &SharedCore, net: &Net, path: &Path) {
++    let name_disp = path.file_name().map(|s| s.to_string_lossy().to_string())
++        .unwrap_or_else(|| path.display().to_string());
++    set_busy(core, &format!("Импорт {}...", name_disp));
++    say(core, &format!("Импорт сборки {}...", name_disp));
++    let data = match std::fs::read(path) {
++        Ok(d) => d,
++        Err(e) => { jm_fail(core, format!("{}: {}", name_disp, e)); return; }
++    };
++    let mut z = match zip::ZipArchive::new(std::io::Cursor::new(&data)) {
++        Ok(z) => z,
++        Err(e) => { jm_fail(core, format!("{}: это не .mrpack ({}): {}", name_disp, "not a zip", e)); return; }
++    };
++    let index_bytes = match zip_read_entry(&mut z, "modrinth.index.json") {
++        Ok(b) => b,
++        Err(e) => { jm_fail(core, format!("{}: {}", name_disp, e)); return; }
++    };
++    let index = match parse_mrpack_index(&index_bytes) {
++        Ok(i) => i,
++        Err(e) => { jm_fail(core, format!("{}: {}", name_disp, e)); return; }
++    };
++    let game_dir = { let c = core.lock().unwrap(); c.paths.game_dir.clone() };
++    // 1) files[] — download into the game folder (mods/, shaderpacks/, config/...)
++    let (mut ok_n, mut skip_n, mut err_n) = (0usize, 0usize, 0usize);
++    for f in &index.files {
++        if f.skip_client { skip_n += 1; continue; }
++        let Some(rel) = safe_rel_path(&f.path) else { err_n += 1; continue; };
++        let dest = game_dir.join(&rel);
++        if let Some(par) = dest.parent() { mkdir_p(par); }
++        if dest.is_file() && (f.sha1.is_empty() || sha1_of_file(&dest) == f.sha1.to_lowercase()) {
++            ok_n += 1; continue; // already there and intact
++        }
++        if f.url.is_empty() { err_n += 1; continue; }
++        let label = rel.display().to_string();
++        match net.http_download(&f.url, &dest, &label, &|_,_|{}) {
++            Ok(()) => {
++                if !f.sha1.is_empty() && sha1_of_file(&dest) != f.sha1.to_lowercase() {
++                    remove_file(&dest);
++                    say(core, &format!("sha1 mismatch: {}", f.path));
++                    err_n += 1;
++                } else { ok_n += 1; }
++            }
++            Err(e) => { say(core, &format!("{}: {}", f.path, e)); err_n += 1; }
++        }
++    }
++    // 2) overrides/* — plain files copied as-is (safe_rel_path checked here too)
++    let mut ov_n = 0usize;
++    let names: Vec<String> = (0..z.len()).filter_map(|i| z.by_index(i).ok().map(|e| e.name().to_string())).collect();
++    for nm in names {
++        let Some(rel) = nm.strip_prefix("overrides/").map(|s| s.to_string()) else { continue };
++        if rel.is_empty() { continue; }
++        let Some(rel) = safe_rel_path(&rel) else { continue };
++        let dest = game_dir.join(&rel);
++        if nm.ends_with('/') {
++            mkdir_p(&dest);
++            continue;
++        }
++        if let Some(par) = dest.parent() { mkdir_p(par); }
++        match zip_read_entry(&mut z, &nm) {
++            Ok(bytes) => { if write_file(&dest, &bytes) { ov_n += 1; } else { err_n += 1; } }
++            Err(_) => { err_n += 1; }
++        }
++    }
++    // 3) dependencies — loader auto-install (Fabric profile is 26.x-only here)
++    let mut dep_msgs: Vec<String> = Vec::new();
++    for (k, v) in &index.deps {
++        match k.as_str() {
++            "minecraft" => {
++                if v != MC_VERSION {
++                    dep_msgs.push(format!(
++                        "сборка для MC {}: моды скопированы, но Fabric-профиль лаунчера ставится только на {}",
++                        v, MC_VERSION));
++                }
++            }
++            "fabric-loader" => {
++                set_busy(core, &format!("Fabric {}...", v));
++                {
++                    if let Ok(mut c) = core.lock() { c.fabric.latest = v.clone(); }
++                }
++                let (ok, err, msg) = crate::loaders::install_fabric(core, net);
++                if ok { crate::loaders::scan_installed(core); dep_msgs.push(msg); }
++                else { dep_msgs.push(format!("Fabric {}: {}", v, err)); }
++            }
++            "forge" => {
++                set_busy(core, &format!("Forge {}...", v));
++                {
++                    if let Ok(mut c) = core.lock() { c.forge.latest = v.clone(); }
++                }
++                crate::loaders::job_install_loader(core, net, "forge", false);
++                if let Ok(c) = core.lock() {
++                    if c.forge.installed { dep_msgs.push(format!("Forge {} установлен", v)); }
++                    else { dep_msgs.push(format!("Forge {}: {}", v, c.forge.error)); }
++                }
++            }
++            "quilt-loader" => dep_msgs.push("Quilt не поддерживается — сборки на Fabric совместимы частично".into()),
++            _ => {}
++        }
++    }
++    let mut summary = format!(
++        "Сборка {} импортирована: файлов {}, пропущено (серверные) {}, ошибок {}, override-файлов {}.",
++        name_disp, ok_n, skip_n, err_n, ov_n);
++    for m in &dep_msgs { summary.push_str(&format!("\n  • {}", m)); }
++    if err_n > 0 {
++        summary.push_str("\nЧасть файлов не скачалась — запустите импорт ещё раз, уже готовые пропустятся.");
++    }
++    jm_ok(core, summary);
++    scan_installed(core);
++}
++
++// ---------------------------------------------------------------- tests
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ver(loaders: &[&str], games: &[&str], fname: &str) -> Value {
++        serde_json::json!({
++            "loaders": loaders, "game_versions": games,
++            "files": [{"filename": fname, "url": format!("https://cdn/{}/{}", loader0(loaders), fname),
++                       "primary": true, "hashes": {"sha1": "abc"}}]
++        })
++    }
++    fn loader0(l: &[&str]) -> String { l.first().unwrap_or(&"fabric").to_string() }
++
++    #[test]
++    fn test_pick_version_exact_preferred() {
++        let vs = vec![
++            ver(&["fabric"], &["1.20.1"], "a.jar"),
++            ver(&["fabric"], &["26.3"], "b.jar"),
++            ver(&["forge"], &["26.3"], "c.jar"),
++        ];
++        let (i, q) = pick_version(&vs, "fabric", "26.3").unwrap();
++        assert_eq!(i, 1); assert_eq!(q, 0);
++    }
++
++    #[test]
++    fn test_pick_version_loose_fallback() {
++        let vs = vec![ver(&["fabric"], &["1.21.4"], "a.jar")];
++        let (i, q) = pick_version(&vs, "fabric", "26.3").unwrap();
++        assert_eq!(i, 0); assert_eq!(q, 1);
++        // wrong loader → nothing
++        assert!(pick_version(&vs, "forge", "26.3").is_none());
++    }
++
++    #[test]
++    fn test_primary_file_picks_primary_jar() {
++        let v = serde_json::json!({"files": [
++            {"filename": "x.zip", "url": "https://a/x.zip", "primary": false},
++            {"filename": "x.jar", "url": "https://a/x.jar", "primary": true,
++             "hashes": {"sha1": "ABC"}}]});
++        let (f, u, s) = primary_file(&v).unwrap();
++        assert_eq!(f, "x.jar"); assert_eq!(u, "https://a/x.jar"); assert_eq!(s, "ABC");
++        // no jar at all → None
++        let v2 = serde_json::json!({"files": [{"filename": "x.zip", "url": "u"}]});
++        assert!(primary_file(&v2).is_none());
++    }
++
++    #[test]
++    fn test_safe_rel_path() {
++        assert_eq!(safe_rel_path("mods/a.jar").unwrap().to_string_lossy(), "mods/a.jar");
++        assert!(safe_rel_path("../escape.jar").is_none());
++        assert!(safe_rel_path("/abs/path.jar").is_none());
++        assert!(safe_rel_path("mods/../../out.jar").is_none());
++        assert!(safe_rel_path("").is_none());
++    }
++
++    #[test]
++    fn test_parse_mrpack_index() {
++        let idx = serde_json::json!({
++            "formatVersion": 1,
++            "dependencies": {"minecraft": "26.3", "fabric-loader": "0.16.9"},
++            "files": [
++                {"path": "mods/a.jar", "downloads": ["https://cdn/a.jar"],
++                 "hashes": {"sha1": "AAA"}, "env": {"client": "required", "server": "required"}},
++                {"path": "mods/srv.jar", "downloads": ["https://cdn/s.jar"],
++                 "hashes": {"sha1": "BBB"}, "env": {"client": "unsupported", "server": "required"}},
++                {"path": "../evil.jar", "downloads": ["https://cdn/e.jar"],
++                 "hashes": {"sha1": "CCC"}}
++            ]
++        }).to_string().into_bytes();
++        let idx = parse_mrpack_index(&idx).unwrap();
++        assert_eq!(idx.deps.len(), 2);
++        assert_eq!(idx.files.len(), 2); // "../evil.jar" rejected
++        assert!(!idx.files[0].skip_client);
++        assert!(idx.files[1].skip_client);
++        assert_eq!(idx.files[0].url, "https://cdn/a.jar");
++    }
++
++    #[test]
++    fn test_mrpack_import_offline_overrides_only() {
++        // a real .mrpack (zip) with an empty files[] + overrides file —
++        // the full import path with zero network
++        let base = std::env::temp_dir().join(format!("jm_test_{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&base);
++        let game_dir = base.join("game");
++        mkdir_p(&game_dir);
++        let idx = serde_json::json!({
++            "formatVersion": 1,
++            "dependencies": {"minecraft": "26.3"},
++            "files": []
++        }).to_string();
++        let mrpack = base.join("pack.mrpack");
++        {
++            let f = std::fs::File::create(&mrpack).unwrap();
++            let mut z = zip::ZipWriter::new(f);
++            let opts = zip::write::SimpleFileOptions::default();
++            z.start_file("modrinth.index.json", opts).unwrap();
++            std::io::Write::write_all(&mut z, idx.as_bytes()).unwrap();
++            z.start_file("overrides/config/pack.toml", opts).unwrap();
++            std::io::Write::write_all(&mut z, b"mode=fun\n").unwrap();
++            z.finish().unwrap();
++        }
++        let paths = crate::paths::AppPaths::with_base(base.join("app"));
++        let core: SharedCore = std::sync::Arc::new(std::sync::Mutex::new(
++            crate::core::Core::new(paths, false)));
++        {
++            let mut c = core.lock().unwrap();
++            c.paths.game_dir = game_dir.clone();
++        }
++        let net = Net::new();
++        job_import_mrpack(&core, &net, &mrpack);
++        let cfg = game_dir.join("config/pack.toml");
++        assert!(cfg.is_file(), "overrides/config/pack.toml must land in game_dir");
++        assert_eq!(std::fs::read(&cfg).unwrap(), b"mode=fun\n");
++        let msg = core.lock().unwrap().jm.last_msg.clone();
++        assert!(msg.contains("импортирована"), "summary: {}", msg);
++        assert!(msg.contains("override-файлов 1"), "summary: {}", msg);
++        let _ = std::fs::remove_dir_all(&base);
++    }
++
++    #[test]
++    fn test_toggle_and_scan_offline() {
++        let base = std::env::temp_dir().join(format!("jm_scan_{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&base);
++        let paths = crate::paths::AppPaths::with_base(base.clone());
++        paths.create_dirs();
++        let core: SharedCore = std::sync::Arc::new(std::sync::Mutex::new(
++            crate::core::Core::new(paths, false)));
++        let mods = { core.lock().unwrap().paths.mods_dir.clone() };
++        mkdir_p(&mods);
++        write_file(&mods.join("sodium.jar"), b"jarbytes");
++        write_file(&mods.join("horizoncore-26.jar"), b"system");
++        scan_installed(&core);
++        {
++            let c = core.lock().unwrap();
++            assert_eq!(c.jm.installed.len(), 2);
++            assert!(c.jm.installed.iter().any(|m| m.system && m.name == "horizoncore-26.jar"));
++        }
++        job_toggle(&core, "sodium.jar", false);
++        {
++            let c = core.lock().unwrap();
++            let m = c.jm.installed.iter().find(|m| m.name == "sodium.jar").unwrap();
++            assert!(m.disabled);
++        }
++        // protected mod refuses
++        job_delete(&core, "horizoncore-26.jar");
++        assert!({ core.lock().unwrap().paths.mods_dir.join("horizoncore-26.jar") }.is_file());
++        // normal delete works
++        job_toggle(&core, "sodium.jar", true);
++        job_delete(&core, "sodium.jar");
++        {
++            let c = core.lock().unwrap();
++            assert!(!c.jm.installed.iter().any(|m| m.name == "sodium.jar"));
++        }
++        let _ = std::fs::remove_dir_all(&base);
++    }
++}
