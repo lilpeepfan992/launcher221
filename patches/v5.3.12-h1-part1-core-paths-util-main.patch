@@ -1,0 +1,132 @@
+diff --git a/src/core.rs b/src/core.rs
+index 08e2e94..801a473 100644
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -12,7 +12,7 @@ pub const CLIENT_SHA1: &str = "e877b6a07acd633fb3bb475002175cec036e7b87";
+ pub const SERVER_SHA1: &str = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c";
+ pub const VERSION_JSON_SHA1: &str = "11f1aefe473eefba0af62e3286c33b692807b2eb";
+ pub const LAUNCHER_NAME: &str = "launcher21";
+-pub const LAUNCHER_VERSION: &str = "5.3.7";
++pub const LAUNCHER_VERSION: &str = "5.3.12";
+ 
+ /// Выбранная версия Minecraft (config.mc_version; пусто/26.3 = дефолт HorizonCore).
+ pub fn selected_version(core: &SharedCore) -> String {
+@@ -155,6 +155,8 @@ pub struct Core {
+     // from, its fetch state); detail_cache avoids a re-fetch per click.
+     pub detail: Option<(CatalogKind, CatalogItem, DetailState)>,
+     pub detail_cache: HashMap<String, crate::catalog::CatalogDetail>,
++    // v5.3.12: Java-mods page (Modrinth jars for the Java client, game/mods)
++    pub jm: crate::javamods::JavaModsPage,
+ }
+ 
+ /// v5.3.7: fetch state of an open detail page.
+@@ -214,6 +216,7 @@ impl Core {
+             skin_rgba: None, skin_for: String::new(), skin_full_rgba: None,
+             icon_pixels: HashMap::new(), icon_failed: HashSet::new(),
+             detail: None, detail_cache: HashMap::new(),
++            jm: crate::javamods::JavaModsPage::default(),
+             pages: [
+                 CatalogPage::new(CatalogKind::Packs, "Resource Packs"),
+                 CatalogPage::new(CatalogKind::Maps, "Maps"),
+@@ -373,6 +376,13 @@ pub fn run_job(core: SharedCore, net: crate::net::Net, echo: bool, job: Job) {
+             Job::LoadMore(kind) => job_search_more(&core, &net, kind),
+             Job::InstallVersion { kind, version, title } =>
+                 job_install_version(&core, &net, kind, version, title),
++            Job::JavaModsSearch => crate::javamods::job_search(&core, &net),
++            Job::JavaModsInstall { id, title } =>
++                crate::javamods::job_install(&core, &net, &id, &title),
++            Job::JavaModsToggle { name, enable } =>
++                crate::javamods::job_toggle(&core, &name, enable),
++            Job::JavaModsDelete { name } => crate::javamods::job_delete(&core, &name),
++            Job::MrpackImport(path) => crate::javamods::job_import_mrpack(&core, &net, &path),
+         }
+     });
+ }
+@@ -395,6 +405,12 @@ pub enum Job {
+     Detail(CatalogKind, CatalogItem),
+     LoadMore(CatalogKind),
+     InstallVersion { kind: CatalogKind, version: crate::catalog::DetailVersion, title: String },
++    // v5.3.12: Java-mods page (Modrinth jars) + .mrpack import
++    JavaModsSearch,
++    JavaModsInstall { id: String, title: String },
++    JavaModsToggle { name: String, enable: bool },
++    JavaModsDelete { name: String },
++    MrpackImport(std::path::PathBuf),
+ }
+ 
+ // ---------------------------------------------------------------- probe
+diff --git a/src/main.rs b/src/main.rs
+index d632ba9..660e586 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -13,6 +13,7 @@ mod github;
+ mod horizoncore_jar;
+ mod java;
+ mod java_launch;
++mod javamods;
+ mod loaders;
+ mod mojang;
+ mod msakeys;
+@@ -139,6 +140,15 @@ fn main() {
+         std::process::exit(if failed { 1 } else { 0 });
+     }
+ 
++    // v5.3.12: headless .mrpack import (rig mode, no GUI): --mrpack <file>
++    if let Some(mp) = arg_value(&args, "--mrpack") {
++        crate::javamods::job_import_mrpack(&core, &net, std::path::Path::new(&mp));
++        let failed = core.lock()
++            .map(|c| c.jm.last_msg.is_empty() || !c.jm.last_msg.contains("импортирована"))
++            .unwrap_or(true);
++        std::process::exit(if failed { 1 } else { 0 });
++    }
++
+     // local skin/discovery service (skins of all players come from ely.by)
+     if let Some(srv) = skinsrv::start(core.clone()) {
+         let port = srv.port;
+diff --git a/src/paths.rs b/src/paths.rs
+index 094084e..b42078a 100644
+--- a/src/paths.rs
++++ b/src/paths.rs
+@@ -15,6 +15,7 @@ pub struct AppPaths {
+     pub skins: PathBuf,         // data/skins
+     pub game_dir: PathBuf,      // data/game
+     pub mods_dir: PathBuf,      // data/game/mods
++    pub mods_disabled_dir: PathBuf, // data/game/mods-disabled (v5.3.12 Java mods)
+     pub hmods_dir: PathBuf,     // data/game/horizon-mods (native .hmod)
+     pub shaders_dir: PathBuf,   // data/game/shaderpacks (engine reads this folder)
+     pub rp_dir: PathBuf,        // data/game/resourcepacks
+@@ -59,6 +60,7 @@ impl AppPaths {
+             skins: data.join("skins"),
+             game_dir: game_dir.clone(),
+             mods_dir: game_dir.join("mods"),
++            mods_disabled_dir: game_dir.join("mods-disabled"),
+             hmods_dir: game_dir.join("horizon-mods"),
+             shaders_dir: game_dir.join("shaderpacks"),
+             rp_dir: game_dir.join("resourcepacks"),
+@@ -79,7 +81,7 @@ impl AppPaths {
+         for d in [&self.data, &self.mc, &self.libs, &self.assets, &self.versions,
+                   &self.loaders_dir,
+                   &self.prepared, &self.java_root, &self.natives_dir, &self.skins,
+-                  &self.game_dir, &self.mods_dir, &self.hmods_dir, &self.shaders_dir,
++                  &self.game_dir, &self.mods_dir, &self.mods_disabled_dir, &self.hmods_dir, &self.shaders_dir,
+                   &self.rp_dir, &self.saves_dir, &self.maps_dir, &self.datapacks_dir,
+                   &self.cache, &self.icons_cache, &self.logs_dir] {
+             crate::util::mkdir_p(d);
+diff --git a/src/util.rs b/src/util.rs
+index 09281a6..968f479 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -174,6 +174,13 @@ pub fn fmt_downloads(n: u64) -> String {
+     else { format!("{}", n) }
+ }
+ 
++/// v5.3.12: human-readable file size for the Java-mods list.
++pub fn fmt_bytes(n: u64) -> String {
++    if n >= 1_048_576 { format!("{:.1} MB", n as f64 / 1_048_576.0) }
++    else if n >= 1024 { format!("{} KB", n / 1024) }
++    else { format!("{} B", n) }
++}
++
+ pub fn exe_suffix() -> &'static str { if cfg!(windows) { ".exe" } else { "" } }
+ 
+ pub fn os_name() -> &'static str { if cfg!(windows) { "windows" } else { "linux" } }
